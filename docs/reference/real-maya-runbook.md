@@ -1,10 +1,14 @@
 # Maya MCP Server — v1.0.0 真机验证窗执行手册 (Runbook)
 
+> **这份文件是什么（白话摘要）**：2026 年 9 月那轮"在真 Maya 上跑一遍"的验证手册，留作历史记录，正文不改。它讲的是怎么在一台装好 Maya 2024 的机器上，按三条车道（mayapy 无界面、桌面脚本、GUI 界面）把十项检查逐项跑完并记下结果。真正的结果表在 `docs/evidence/real-maya-window-2026-09-30.md`，本文只是当时的操作步骤。文中 `D-xxx` 是已退役决策账本的编号，原文用 `git show '1c5befe^:docs/decision-ledger.md'` 取；`.scratch/` 下的草稿不入仓。第 5 步那个"换场景前先看有没有未保存改动"的检查，现在工具返回里看得见：`scene_snapshot` 和 `scene_rollback` 都会报，但只报不拦，第 5 步的人工检查照旧。词表里它现在叫「未保存改动检查」，旧的「脏场景守卫」不再用；下文和页眉里还写着旧名字，查词表请找「未保存改动检查」。
+
 > **文档标识**：docs/reference/real-maya-runbook.md（原工作副本 `.scratch/t32/runbook.md`，rev 1.1 返工修订版；`.scratch/` 已不入仓）
 > **修订日期**：2026-09-29
 > **审计返工依据**：2026-09-29 T-32a 独立审计报告（纠正 D-146 渠道与单次核销语义、跑序上下游依赖、框2 版本矩阵拆行、Scope 固定行 build/stdio 补齐、GUI 前置脏场景守卫、AC-01 逃生通道恢复 live GUI 降级退路、度量口径订正）
 > **权威决策依据**：退役决策账本 D-148（R32 主题面裁决）、D-149（真机验证窗执行契约）、D-150（发版序与前向立法）、D-109（凭证入仓纪律）、D-131（用户末行裁决权）、D-049（环境披露档）、D-145β / D-146（发布收录与核销）、GLOSSARY.md（脏场景守卫）；账本原文恢复：`git show '1c5befe^:docs/decision-ledger.md'`
 > **性质声明**：本件原为操作类非耐久运行手册（原留存 `.scratch/`），现作为历史归档收入 `docs/reference/`；窗收尾时的 AC 卡骨架与逐框结果表作为正式裁决产物随成果合入 `docs/evidence/`。
+
+> **证据工件路径声明（2026-10-29 补注）**：下文各 AC 卡 `Artifact Destination` 字段与第七节逐框结果汇总表记录的是窗口当时规划的工件命名与落点，不保证已产出并提交。经对仓库全部历史核查（`git log --all --full-history -- <path>`），除 `probe-box05-client-multiblock.json`、`probe-box07-cmds-audit.json`、`probe-box08-signature-diff.json` 三份确已入库外，其余逐框工件路径在任何提交中都从未出现过对应文件。本窗真正在仓的证据以 `docs/evidence/real-maya-window-2026-09-30.md` 的逐框结果表为准，配套探针工件见 `docs/evidence/probes/` 下实际存在的文件（例如 `probe-box07-box10.json`、`probe-qt-rst-fin.json`、`probe-box06-linux-wsl.json`）。正文不因本注记改动：各 AC 卡、预期读回、版本矩阵披露与逃生通道保持原样，本件只作注记，不改写历史正文。
 
 ---
 

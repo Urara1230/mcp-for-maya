@@ -7,8 +7,576 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-11-16
+
+Maya correctness plus governance release. World bounding boxes now match Maya's
+own for geometry that fills its box, and stop widening with hierarchy depth;
+camera framing, zone geometry and query payloads report lengths in the scene's
+working unit; `scene_plan` recommendations recognize all seven zones and search
+the four with a query table (entrance, display, furniture, lighting), survive a
+partially measured zone envelope, and run off the event loop under a 5 s soft
+budget with offline circuit-breaking. The security audit's remaining sanitizer
+and checkout gaps are closed, `safe_mode` gets a deny-by-default allowlist
+matrix, and validator registration answers hostile `str` subclasses with its own
+error envelope. CI now fails closed on an untrustworthy mypy run and checks the
+key jobs' wiring; the historical mypy baseline is retired and the MCP tool set
+is unchanged.
+
+### Fixed
+
+- **World bounding boxes no longer widen layer by layer when a rotated child
+  sits under a rotated parent (#273, Refs #266)** —
+  `_world_bbox()` read `MFnDagNode.boundingBox` on the node itself. On a
+  transform that box is already axis-aligned and already widened by each
+  child's own rotation, so a rotation above it could only add more; nothing
+  could un-rotate it. A 10 cm cube with a +30° parent and a -30° child (the
+  two rotations cancel in world space) measured 18.66. The helper now walks
+  the shapes at or below the node and puts each shape's object-space box
+  through that shape path's inclusive matrix: every box is transformed once,
+  so the looseness no longer compounds with depth. Nodes with no readable
+  shape keep the cached-box read. `MDagPath.child()` hands back an MObject on
+  Maya 2024, so the walk extends the path it is on with `push()` instead of
+  assuming a path; `MBoundingBox` there has no `isEmpty()`, so a shape whose
+  box reads Maya's default (0,0,0)..(0,0,0) in object space is checked by
+  vertex count (`MFnMesh.numVertices`, with `polyEvaluate` as the fallback
+  because `MFnMesh` refuses a mesh node with no geometry data): 0 vertices is
+  empty and is skipped,
+  one vertex on the object origin is real and is kept (an empty mesh would
+  otherwise pull a far-away union back to the origin). Live
+  Maya 2024 reports the case as 10 (old: 18.66), equal to
+  `cmds.exactWorldBoundingBox`; `get_scene_graph` measured 10.21 ms at 115
+  objects and 86.57–151.01 ms at 1015 across four runs, while one 200-deep
+  chain (216 objects) took 145–373 ms — the O(depth^2) shape a nested
+  hierarchy costs, outside the object-count target. Geometry that does not
+  fill
+  its own box can
+  still measure up to one axis-alignment too wide, but no longer by layer;
+  the `scene_snapshot`, `scene_measure`, `scene_assert` and `scene_inspect`
+  tool descriptions state that boundary.
+  Broken version: 0.7.0 and earlier; fixed version: 0.8.0.
+  Evidence:
+  `tests/test_maya_scene_module.py::TestWorldBboxMatchesExactBox::test_child_rotation_cancelling_the_parent_reports_the_true_width`,
+  `tests/test_maya_stub.py::TestSceneGraph::test_cached_box_is_loose_but_the_module_walks_shapes`,
+  `tests/test_maya_scene_module.py::TestWorldBboxMatchesExactBox::test_translate_is_applied_once`,
+  `tests/test_maya_scene_module.py::TestWorldBboxMatchesExactBox::test_nested_child_under_a_moved_parent`,
+  `tests/test_maya_scene_module.py::TestWorldBboxMatchesExactBox::test_shape_path_still_matches_the_exact_box`,
+  `tests/test_maya_scene_module.py::TestWorldBboxMatchesExactBox::test_a_default_box_shape_is_skipped_but_a_real_point_is_kept`,
+  `tests/test_maya_scene_module.py::TestWorldBboxMatchesExactBox::test_an_empty_mesh_and_a_vertex_on_the_object_origin_are_told_apart`,
+  `docs/evidence/probes/probe-273-world-bbox-shape-walk-gui-maya2024.json`.
+
+- **Error messages redact UNC shares and absolute Unix paths (security audit
+  VULN-003)** —
+  `sanitize_error_message` matched drive-letter paths and `/home`/`/Users`
+  only, so `/opt/...`, `/var` or `\\server\share\...` in an exception text
+  reached the MCP client verbatim and disclosed the host directory layout.
+  Absolute paths are now redacted wherever they appear: one-segment Unix
+  paths, both slash forms of a UNC share, `file:`/`smb:` URLs, and URL text,
+  which loses its host along with its path. A path run ends at whitespace or a
+  quote, so punctuation straight after a path is swallowed with it. A
+  directory name containing a space keeps its tail; that is the shape still
+  visible. The drive-letter rule gained a path boundary: it read the `s://` in
+  `https://host/a` as drive `s:` and mangled URLs in error text.
+  Broken version: 0.7.0 and earlier; fixed version: 0.8.0.
+  Evidence:
+  `tests/test_security.py::TestSanitizeErrorMessagePaths::test_absolute_unix_path_outside_home`,
+  `tests/test_security.py::TestSanitizeErrorMessagePaths::test_single_segment_absolute_path`,
+  `tests/test_security.py::TestSanitizeErrorMessagePaths::test_unc_share_path`,
+  `tests/test_security.py::TestSanitizeErrorMessagePaths::test_forward_slash_share_path`.
+- **Camera framing converts to the scene's working unit before placing the
+  camera (#272, Refs #266)** —
+  `create_camera_shot` computed the target size and camera position from
+  OpenMaya centimetres, then handed them to `cmds.move`, which reads the
+  scene's working unit. A centimetre scene made the two agree, so the default
+  scene never showed it; in a metre scene the camera landed 100x too far and
+  the target never entered the frame. The position and box size now convert
+  once through `MDistance`, `position`/`distance` come back in the working
+  unit, and the `camera_create` description names it. A centimetre scene keeps
+  its old numbers and 0.1 cm rounding; other units report no coarser than
+  0.1 cm.
+  Broken version: 0.7.0 and earlier; fixed version: 0.8.0.
+  Evidence:
+  `tests/test_maya_scene_module.py::TestCameraShotUnits::test_metre_scene_frames_the_target`,
+  `tests/test_maya_scene_module.py::TestCameraShotUnits::test_metre_scene_adds_the_target_offset`,
+  `tests/test_maya_scene_module.py::TestCameraShotUnits::test_centimetre_scene_output_is_unchanged`,
+  `tests/test_maya_scene_module.py::TestCameraShotUnits::test_inch_scene_is_no_coarser_than_cm`,
+  `tests/test_maya_scene_module.py::TestCameraShotUnits::test_aim_fallback_aims_in_both_units`.
+- **World bounding boxes match Maya's own for the reported cases, and zone
+  geometry reports the working unit it declares (#266, Refs #263, Refs #31,
+  Refs #177)** —
+  `_world_bbox()` multiplied `MFnDagNode.boundingBox` by the inclusive matrix,
+  but on a transform that box is already in parent space (it carries the
+  node's own translate/rotate), so every node's transform landed twice: a
+  100 cm cube at (200, 50, 300) came back at 350..450 instead of 150..250, and
+  a 45° rotation measured 200 wide instead of 141.421. Transform paths now use
+  `exclusiveMatrix()` and shape paths keep `inclusiveMatrix()`, told apart by
+  `dag.hasFn(kTransform)`. The same helper fixes `scene_snapshot`'s `b` field
+  and `scene_assert`'s `bbox_min`/`bbox_max`, which reported parent-space boxes
+  next to a world position. `get_zone_geometry()` now converts OpenMaya
+  centimetres to the working unit it declares, so a metre scene no longer
+  feeds sizes 100x too large into `scene_plan(recommend_assets=True)`.
+  Reading the cached box cannot un-rotate it: a rotation above the node can
+  only over-approximate, so the result is exact for every case in the issue
+  (translate-only chains, and box-shaped geometry) and conservative for
+  rotated geometry that does not fill its own box.
+  Broken version: 0.7.0 and earlier for the double transform, the zone
+  geometry read is unreleased; fixed version: 0.8.0.
+  Evidence:
+  `tests/test_maya_scene_module.py::TestWorldBboxMatchesExactBox::test_translate_is_applied_once`,
+  `tests/test_maya_scene_module.py::TestReportedBoxIsWorldSpace::test_scene_graph_reports_the_world_box_of_a_nested_object`,
+  `tests/test_maya_scene_module.py::TestWorldBboxMatchesExactBox::test_rotation_gives_the_same_extents_as_the_exact_box`,
+  `tests/test_zone_geometry_module.py::TestZoneGeometry::test_sizes_are_in_the_working_unit_the_result_declares`,
+  `tests/test_scene_tools_json.py::TestRecommendAssetsTargetAndSizing::test_zone_bbox_metres_fields_match_the_geometry`,
+  `tests/test_scene_tools_json.py::TestRecommendAssetsTargetAndSizing::test_zone_bbox_metres_fields_in_a_metre_scene`,
+  `docs/evidence/probes/probe-266-world-bbox-units-gui-maya2024.json`,
+  `docs/evidence/probes/probe-266-fivezone-recommendations-gui-maya2024.json`.
+
+- **Query payloads label the working unit and now report lengths in it
+  (#271, Refs #266)** —
+  `scene_snapshot`, `scene_measure` and `scene_inspect` read lengths from
+  OpenMaya, which always returns internal centimetres, but printed them next
+  to the unit `currentUnit` names. A metre scene therefore showed 130 for a
+  1.3 m door. Every reported length now converts once, before rounding:
+  object positions, box corners, sizes, measure distances/gaps/overlaps,
+  neighbor distances, full-detail vertex positions and zone centers/boxes.
+  `scene_validate`'s `min_clearance` keeps its internal-centimetre rule values
+  and reports `actual` in the same centimetres. Centimetre scenes keep their
+  exact previous numbers.
+  Broken version: 0.7.0 and earlier; fixed version: 0.8.0.
+  Evidence:
+  `tests/test_maya_scene_module.py::TestWorkingUnitLengths::test_scene_graph_reports_working_unit_lengths`,
+  `tests/test_maya_scene_module.py::TestWorkingUnitLengths::test_measure_modes_convert_every_length`,
+  `tests/test_maya_scene_module.py::TestWorkingUnitLengths::test_full_detail_vertex_positions_follow_the_working_unit`,
+  `tests/test_maya_scene_module.py::TestWorkingUnitLengths::test_zone_map_display_units_scales_boxes`,
+  `tests/test_maya_scene_module.py::TestConstraints::test_min_clearance_keeps_centimetre_thresholds_in_a_metre_scene`,
+  `tests/test_maya_scene_module.py::TestConstraints::test_min_clearance_keeps_precision_below_the_display_rounding`,
+  `tests/test_scene_tools_json.py::TestToolWorkingUnitOutput::test_scene_snapshot_json_uses_working_unit`,
+  `tests/test_scene_tools_json.py::TestToolWorkingUnitOutput::test_scene_inspect_json_uses_working_unit`,
+  `tests/test_scene_tools_json.py::TestToolWorkingUnitOutput::test_scene_inspect_cos_names_a_converted_unit`,
+  `tests/test_scene_tools_json.py::TestToolWorkingUnitOutput::test_scene_inspect_rebuilds_neighbor_distances_after_a_unit_change`,
+  `tests/test_scene_tools_json.py::TestToolWorkingUnitOutput::test_scene_inspect_zone_json_uses_working_unit`,
+  `tests/test_cos_formatter.py::TestFormatInspectCos::test_metre_inspect_names_the_unit`,
+  `tests/test_cos_formatter.py::TestFormatZoneMapCos::test_converted_zone_names_the_unit`.
+
+- **`scene_plan` recommendations no longer drop candidates against a partially measured zone envelope (#262, Refs #31, Refs #177)** —
+  when a zone's bounding box is built from partially measured objects
+  (`unmeasured_count > 0`, `target.measurement="partial_zone_envelope"`), models
+  whose valid dimensions exceed the measured envelope are now returned in
+  `unverified_candidates` with `size_status="unverified"` and
+  `reason_code="zone_envelope_incomplete"` instead of being silently discarded;
+  the real zone extent is unknown, so "obviously too large" cannot be concluded.
+  Models fitting the measured envelope keep `size_status="pass"` with a
+  match reason that states the envelope only bounds measured objects, and
+  clearance/collision stay unverified. Complete envelopes keep the previous
+  exclusion; explicit-object three-axis tolerance is unchanged; fully
+  unmeasurable zones are still skipped without searching.
+  Broken version: unreleased (introduced with the still-unreleased
+  recommendations feature, never shipped); fixed version: 0.8.0.
+  Evidence:
+  `tests/test_asset_recommendation.py::TestPartialZoneEnvelopeCandidates::test_partial_zone_keeps_model_larger_than_measured_bbox_as_unverified`,
+  `tests/test_asset_recommendation.py::TestPartialZoneEnvelopeCandidates::test_complete_zone_still_excludes_model_larger_than_bbox`,
+  `tests/test_asset_recommendation.py::TestPartialZoneEnvelopeCandidates::test_partial_zone_fitting_model_passes_without_claiming_full_space`.
+
+### Added
+
+- **`scene_plan` recommendations run off the event loop under a 5s soft time budget with offline circuit-breaking and corrupt-metadata guards (#220, Refs #31)** —
+  `_recommend_for_plan` now runs synchronous Poly Haven index search inside a
+  daemon worker thread under a 5-second monotonic soft deadline (`DEFAULT_RECOMMEND_BUDGET_S`),
+  forwarding remaining time as HTTP `timeout`, stopping new queries cleanly once
+  exhausted (`truncation.budget=true`, `budget_exhausted`), and never claiming to
+  force-kill an already-running thread. Search reuses `polyhaven._index_cache`
+  (`SEARCH_INDEX_TTL_S=300`), so a warm cache stays `status="ok"` offline, while
+  shared-index failures (`network_unavailable`, `http_error`, `bad_response`,
+  `download_too_large`, `url_not_allowed`) circuit-break the pass cleanly on
+  first failure instead of repeating redundant requests. Corrupt `/assets` JSON,
+  non-string tags/categories/ids, bool polycounts, and huge integer dimensions
+  that overflow `float` are tolerated without affecting `scene_plan`'s own
+  fields; `auto_fix=True` still finishes before fresh zone geometry is read; and
+  `docs/threat-model.md` removes the stale duplicate `scene_plan` row while
+  recording the worker-thread / soft-budget boundary. Evidence:
+  `tests/test_asset_recommendation.py::TestBudgetCircuitBreakerAndCorruptMetadata::test_timeout_forwards_remaining_budget_and_stops_when_exhausted`,
+  `tests/test_asset_recommendation.py::TestBudgetCircuitBreakerAndCorruptMetadata::test_network_unavailable_circuit_breaks_later_queries_and_zones`,
+  `tests/test_asset_recommendation.py::TestBudgetCircuitBreakerAndCorruptMetadata::test_corrupt_asset_metadata_never_crashes_screening`,
+  `tests/test_scene_tools_json.py::TestRecommendAssetsTargetAndSizing::test_search_runs_in_worker_thread_without_blocking_event_loop`,
+  `tests/test_scene_tools_json.py::TestRecommendAssetsTargetAndSizing::test_index_cache_cold_vs_hot_and_offline_via_real_polyhaven`,
+  `tests/test_scene_tools_json.py::TestRecommendAssetsTargetAndSizing::test_auto_fix_runs_before_zone_geometry_read_and_screens_post_fix`,
+  `tests/test_scene_tools_json.py::TestRecommendAssetsTargetAndSizing::test_security_pipeline_audit_envelope_and_no_download_import`,
+  `tests/test_polyhaven.py::TestSearch::test_corrupt_tags_categories_and_asset_ids_never_crash_search`.
+
+- **The mypy gate fails closed on untrustworthy execution** — the mypy CI job
+  now runs `.github/scripts/run_mypy_gate.py` instead of piping mypy straight
+  into the baseline filter. (Update #258: that baseline and its filter were
+  later retired; the baseline-file guard and the filter no longer exist, and a
+  well-formed error report is a hard red. The text below is the #226 record.)
+  The gate classifies mypy's exit code instead of
+  thresholding it, requires a well-formed report on both the clean and the
+  error branch (empty or garbage output is red even when the baseline was empty —
+  the hole #214 measured, where the old pipe returned success for `fix 0 /
+  new 0`), cross-checks the summary's error count against the report body,
+  compares mypy's `checked` count against a live enumeration of
+  `src/**/*.py` so an excluded module is red while a legitimately added module
+  needs no gate edit, and fails closed on a weakened strict trio. The baseline
+  filter ran on both branches, so its nonzero
+  "resolved violations" exit forced a baseline sync when the historic
+  errors were fixed. mypy is invoked with `--config-file pyproject.toml`, so
+  it reads the same configuration the strict guard audits rather than an ini
+  file that out-prioritizes it; a `mypy: error` on stderr is a config fault
+  even with a healthy exit code.
+  Fault verdicts carry the exit code and stderr as evidence.
+  The check requires `strict`, `warn_unused_ignores` and
+  `warn_unused_configs` in `[tool.mypy]`; retiring the baseline took a gate
+  edit, not a file deletion, and #258 made that edit. Limits: the guard enforces a
+  WHITELIST on the first `[tool.mypy]` table — only the trio plus
+  `python_version` may appear (four review rounds found one weakening key
+  after another: strict sub-flags, `ignore_errors`, `disable_error_code`,
+  `semantic_analysis_only`), and mypy overrides tables plus the baseline
+  filter's own `[tool.mypy-baseline]` section are refused outright — a broad
+  ignore mypy actually uses stays a review decision, and a wholesale faked
+  report with a consistent `checked` count is beyond this layer. Details:
+  `docs/ci-wiring.md`. Evidence:
+  `tests/test_run_mypy_gate.py::test_empty_report_with_zero_exit_is_red`,
+  `tests/test_run_mypy_gate.py::test_garbage_report_with_error_exit_is_red`,
+  `tests/test_run_mypy_gate.py::test_an_excluded_module_is_red`,
+  `tests/test_run_mypy_gate.py::test_removing_strict_is_red`,
+  `tests/test_run_mypy_gate.py::test_a_well_formed_type_error_report_is_red`,
+  `tests/test_run_mypy_gate.py::test_cli_green_control_runs_real_mypy_over_this_repo`.
+- **`scene_plan` recommendations cover all 7 built-in zones with word-level filtering, dedup, and rank-band ordering (#218)** —
+  `ZONE_SEARCH_QUERIES` now maps `entrance` (`door`, `sign`), `display`
+  (`shelf`, `counter`, `showcase`, `podium`), `furniture` (`chair`, `table`,
+  `sofa`, `bench`), and `lighting` (`lamp`, `light`), while `shell`, `ip_core`,
+  and `path` stay disabled with zero search calls. Hits pass a normalized
+  word-level check across id, name, tags, and categories (excluding substring
+  false positives such as `sign` matching `design`), deduplicate per zone
+  keeping all `matched_queries` and `best_source_rank`, and sort eligible
+  candidates ahead of `unverified_candidates` by rank band (`1–5`, `6–10`,
+  `11–20`), size difference, `best_source_rank`, and `asset_id`. Output caps at
+  3 per zone and 12 per scene with `search` / `output` truncation flags in
+  both JSON and CoS, while `recommend_assets=False` remains byte-identical.
+  Evidence:
+  `tests/test_asset_recommendation.py::TestZoneTable::test_all_four_recommendable_zones_search_their_mapped_queries`,
+  `tests/test_asset_recommendation.py::TestUnitsAndScreening::test_word_level_check_rejects_substring_false_positives`,
+  `tests/test_asset_recommendation.py::TestDedupAndOrdering::test_same_asset_across_queries_is_deduped_keeping_all_matched_queries`,
+  `tests/test_asset_recommendation.py::TestDedupAndOrdering::test_sort_order_rank_band_then_size_diff_then_best_rank_then_id`,
+  `tests/test_asset_recommendation.py::TestDedupAndOrdering::test_whole_scene_cap_of_twelve_across_all_zones`,
+  `tests/test_scene_tools_json.py::TestRecommendAssets::test_seven_zones_dedup_word_filter_and_cos_through_scene_plan`.
+
+- **Key CI jobs have a wiring check** — missing, skipped or non-blocking
+  lint/mypy/pytest jobs and broken `ci` summary wiring now fail a local check.
+  Limits and local commands: `docs/ci-wiring.md`. Evidence:
+  `tests/test_check_ci_wiring.py::test_a_missing_mypy_and_its_aggregate_need_is_red`,
+  `tests/test_check_ci_wiring.py::test_findings_are_blocking_with_no_opt_out`.
+
+- **`scene_plan` can recommend Poly Haven models for the furniture zone** —
+  the new opt-in `recommend_assets=True` flag reads fresh zone geometry,
+  searches the models index for "chair", and screens the hits against the
+  zone's world-axis bounding box as an upper size limit only (no clearance
+  or collision claims). The plan itself never changes: a search or network
+  failure becomes a structured `offline` note, empty or unmeasurable zones
+  are skipped without a request, and an asset without usable dimensions
+  lands in `unverified_candidates` instead of passing. The search runs on
+  the host — on the calling loop for now; the worker thread and the
+  5-second soft budget land together with T4 — and sends nothing but the
+  query word plus index parameters — no objective, object names, DAG paths,
+  or sizes; and nothing is downloaded or imported. With the flag off (the
+  default), JSON
+  and CoS output are byte-identical and nothing extra is fetched. The
+  annotation matrix gains an honest openWorld hint for `scene_plan`; the
+  tool count stays at 25. T1 scope: the furniture zone with the single
+  query "chair" (#217); the other zones, dedup, and full ordering are T2.
+  Evidence:
+  `tests/test_scene_tools_json.py::TestRecommendAssets::test_enabled_json_attaches_recommendations_and_keeps_the_plan`,
+  `tests/test_scene_tools_json.py::TestRecommendAssets::test_search_failure_reports_offline_and_keeps_the_plan`,
+  `tests/test_scene_tools_json.py::TestRecommendAssets::test_default_call_never_searches_and_omits_the_section`,
+  `tests/test_asset_recommendation.py::TestSearchContract::test_search_gets_the_mapped_queries_and_limit_only`,
+  `tests/test_asset_recommendation.py::TestCapsAndOrder::test_per_zone_cap_is_three_with_output_truncation`,
+  `tests/test_pipeline.py::TestToolAnnotations::test_scene_plan_stays_write_class_with_open_world`.
+- **Unsaved changes are visible in `scene_snapshot`** — the CoS header now always
+  ends with `MODIFIED=y|n`, and `scene_snapshot(format="json")` reports the same
+  fact as the top-level `scene_modified` field. The value is Maya's own flag for
+  the whole scene, read again on every call rather than taken from the
+  object-list cache; changes made through this server's own tools count too, so
+  it says whether anything changed, never who changed it. No tool refuses to run
+  because of the flag's value; if Maya cannot report it, the call errors instead
+  of claiming a clean scene. Evidence:
+  `tests/test_scene_tools_json.py::TestSceneModifiedFlag::test_cached_object_list_does_not_hide_a_later_change`,
+  `tests/test_scene_tools_json.py::TestSceneModifiedFlag::test_cos_header_writes_the_flag_in_both_states`,
+  `tests/test_cos_formatter.py::TestFormatSceneCos::test_modified_flag_reads_y_when_the_scene_changed`.
+- **`scene_rollback` says whether the scene had unsaved changes before the
+  switch** — the result now carries `scene_modified_before`, read fresh (never
+  from the cache) from the same Maya flag `scene_snapshot` reports. The read
+  happens just before the rollback is asked for and before any file is opened;
+  after the open that flag describes the checkpoint, not the scene it replaced.
+  The value never decides anything: `discard_current_state` keeps its old
+  meaning, a changed scene and a clean scene take the same path, and the copy
+  written before the switch is unchanged with its path still in
+  `safety_snapshot`. The one new failure is Maya refusing to answer that
+  question: the call then errors with nothing opened, rather than printing a
+  made-up "clean". The read is its own round trip, so when two rollbacks for one
+  session overlap, the value describes the scene as it was at that read, which
+  may be a scene the other call already replaced; the rollback itself takes the
+  same steps either way. Evidence:
+  `tests/test_scene_tools_json.py::TestRollbackSceneModifiedBefore::test_changed_scene_reports_true_and_writes_the_copy`,
+  `tests/test_scene_tools_json.py::TestRollbackSceneModifiedBefore::test_clean_scene_reports_false`,
+  `tests/test_scene_tools_json.py::TestRollbackSceneModifiedBefore::test_the_object_cache_never_hides_a_later_change`,
+  `tests/test_scene_tools_json.py::TestRollbackSceneModifiedBefore::test_discard_flag_does_not_move_the_reported_state`,
+  `tests/test_scene_tools_json.py::TestRollbackSceneModifiedBefore::test_an_unreadable_flag_stops_before_anything_opens`,
+  `tests/test_checkpoint_rollback.py::TestRollback::test_the_unsaved_flag_never_gates_a_read_back`.
+- **Plain-language glossary plus a local checker for the words it retires** —
+  `GLOSSARY.md` now gives every term one plain sentence and an `_Avoid_:` line
+  naming the words it replaced, and `tools/check_plain_language.py` reads those
+  lines and reports prose uses with file and line. The checker reads tracked
+  prose (Markdown outside code blocks and code spans, Python comments and
+  docstrings, `#` comment lines in TOML/YAML) and skips the records the
+  cleanup must not rewrite: the historical shelf under `docs/reference/`,
+  `docs/evidence/`, released `CHANGELOG` sections, the derived `llms.txt`,
+  `GLOSSARY.md` itself, the security-audit artifacts, and
+  the showcase image generators under `.github/assets-src/`. It is not a CI
+  gate and has no gate-registry entry; only its tests run in the suite. Evidence:
+  `tests/test_check_plain_language.py::test_an_active_doc_with_an_old_word_fails`,
+  `tests/test_check_plain_language.py::test_a_historical_path_with_the_same_word_is_skipped`,
+  `tests/test_check_plain_language.py::test_a_clean_doc_passes`,
+  `tests/test_check_plain_language.py::test_the_real_repo_loads_the_glossary_and_skips_the_records`.
+- **Internal zone-geometry read for the later `scene_plan` recommendation pass** —
+  the `_mcp_scene` module now carries `get_zone_geometry()`, returning
+  the existing zone boxes plus per-object world sizes. It is a separate file
+  inside that module, not a new MCP tool; default `scene_plan` output stays
+  unchanged until #177 wires the helper in. Evidence:
+  `tests/test_zone_geometry_module.py::TestZoneGeometry::test_multiple_zones_match_the_existing_zone_map`,
+  `tests/test_scene_tools_json.py::TestZoneGeometryHostHelper::test_default_scene_plan_bytes_do_not_use_the_helper`.
+- **Opt-in `safe_mode` code allowlist for the code-bearing tools** — `MAYA_MCP_SAFE_MODE=1`
+  makes `execute_code` and `write_module` reject imports outside the v1 allowlist
+  with `[safe_mode_rejected]` before dispatch; the rejection is recorded as
+  `rejected` with the triggering rule id, and the suggestion points at typed
+  tools or unsetting the flag. Default off, and the flag is standalone (not a
+  `MAYA_MCP_DISABLE_*` member), so DISABLE still removes tools from `tools/list`
+  before safe_mode narrows what remains. The response disclosure lands in a
+  follow-up ticket. Evidence:
+  `tests/test_pipeline.py::TestSafeModeGate::test_unsafe_import_rejected_before_dispatch`.
+- **Full deny-by-default `safe_mode` rule matrix** — the code allowlist now also
+  rejects syntax constructs outside the v1 node allowlist (`with`, `raise`,
+  `assert`, `del`, `global`/`nonlocal`, `yield`, `await`, `async`, `match`),
+  references to the denied builtin names (`open`, `eval`, `exec`, `compile`,
+  `__import__`, `globals`, `locals`, `vars`, `getattr`, `setattr`, `delattr`,
+  `input`, `breakpoint`, `help`, `id`, `super`), `__builtins__` references, and
+  any `__x__` attribute access (the `().__class__.__base__.__subclasses__()`
+  family, including the `from x import __path__` spelling), each under its own
+  `safe-mode-*` rule id. `def`/`class`/`lambda` bodies are walked under the
+  same rules recursively. Catches slips, not a boundary. Evidence:
+  `tests/test_security.py::TestScanSafeModeCode::test_allowlisted_constructs_pass`,
+  `tests/test_pipeline.py::TestSafeModeGate::test_rule_matrix_rejects_before_dispatch`.
+
+### Changed
+
+- **The strict-mypy baseline is gone; the type check is a plain zero-error gate
+  (#258)** — the raw strict run over `src/` exits 0 (`Success: no issues found
+  in 34 source files`) with the strict trio and the full live scope unchanged,
+  so the empty historical baseline file and the `mypy-baseline` dependency were
+  deleted. `run_mypy_gate.py` no longer requires a baseline file and no longer
+  runs a filter: a well-formed report carrying any type error is a hard
+  `type_fault` red, while the empty/garbage report, scope and config guards
+  stay. The CI job keeps the name `mypy baseline gate` because the recorded
+  branch-protection setting pins that required-check context (last read
+  2026-11-14; the current value was not re-verified). The closing measurement
+  and the #222 criteria mapping are in
+  `docs/reference/mypy-baseline-retirement-258.md`.
+  Evidence:
+  `tests/test_run_mypy_gate.py::test_a_well_formed_type_error_report_is_red`,
+  `tests/test_run_mypy_gate.py::test_a_clean_run_is_green`,
+  `tests/test_run_mypy_gate.py::test_cli_green_control_runs_real_mypy_over_this_repo`,
+  `docs/reference/mypy-baseline-retirement-258.md`.
+
+- **One light payload for the aesthetic and review paths (#276)** —
+  `analyze_aesthetics()` and `scene_review()`'s lighting check read the same
+  Maya light attributes but built two dicts: 13 fields for the aesthetic
+  engine, 7 for the review. They now call one builder in
+  `scene_light_module.py`, so a field added for one reaches the other and the
+  two cannot drift. The review path gains the shape fields it used to drop,
+  reports world position rounded to 0.1 as the aesthetic path already did, and
+  treats a light with neither shadow attribute as shadowing rather than not.
+  It queries the light transform by its full path instead of the short name.
+  Evidence:
+  `tests/test_scene_light_module.py::TestOneSharedPayload::test_both_consumers_call_the_shared_builder`,
+  `tests/test_scene_light_module.py::TestOneSharedPayload::test_the_payload_carries_every_field_for_every_light_type`,
+  `tests/test_scene_light_module.py::TestOneSharedPayload::test_a_light_without_shadow_attributes_counts_as_shadowing`,
+  `tests/test_maya_scene_module.py::TestSceneReviewLightingPayload::test_review_lighting_score_and_subscores`.
+
+- **Scene and workflow terms now say what they mean** — group 1 of the
+  plain-language pass (#188): `ICEV`, `看图复查`, `scene_snapshot`, `CoS`,
+  `Zone`, `命名规则`, `scene_review`, `自定义检查项`, `场景存档`, `读档` and
+  `临时存档` are rewritten in plain words in both READMEs, the two skill
+  cards, `docs/` prose, the `server.py` instructions, tool descriptions and
+  error strings. Wording for the call record and for the later groups' terms
+  was left out of that pass.
+  Two claims that contradicted the code are
+  fixed: `scene_checkpoint` is described as writing a `.ma` file to disk under
+  `checkpoints/` (it used to be described as living only in Maya's memory),
+  and the zone text now names `get_zone_map()`'s 7 built-in zones instead of
+  the 9 the glossary used to claim. No public tool name, function name,
+  parameter name or error code changed; `llms.txt` was regenerated, not
+  hand-edited. Evidence:
+  `tests/test_checkpoint_rollback.py::TestRollback::test_rollback_missing_snapshot`,
+  `tests/test_checkpoint_rollback.py::TestRollback::test_rollback_corrupt_snapshot`,
+  `.github/scripts/check_llms_txt.py::render`.
+- **Connection and injection terms now say what they mean** — group 2 of the
+  plain-language pass (#189): `入口端口`, `工作端口`, `临时文件注入`,
+  `asset_descriptor`'s handover sheet, `新模块的三条门槛`,
+  `同一个注入模块里的单独文件`, `模块清理约定`, `端口类型探测`,
+  `免探测端口名单` and `两套 Python 环境` are rewritten in plain words in
+  code comments and docstrings, the session-lifecycle guide, `docs/threat-model.md`,
+  `CONTRIBUTING.md`, `AGENTS.md`, the `[Unreleased]` lane and the connection
+  section of both READMEs. The later groups' terms are untouched. One visible
+  string changed wording only: a port that is not Python now says the helper
+  cannot be injected there; its error type, code and control flow are unchanged,
+  and the test that pins the message moved with it. No public tool name,
+  function name, parameter name or error code changed. `llms.txt` was not
+  hand-edited: no tool description changed, and the generator reports it still
+  matches the registry. Evidence:
+  `tests/test_session_manager.py::TestNonPythonExemption::test_probe_mel_port_marks_exemption`,
+  `tests/test_session_manager.py::TestNonPythonExemption::test_exemption_lifts_when_port_stops_listening`,
+  `tests/test_client.py::TestDetectPortType::test_mel_port_answers_0`,
+  `tests/test_client.py::TestDetectPortType::test_probe_exception_is_unknown`,
+  `tests/test_module_teardown.py::TestCreateModuleTeardown::test_teardown_called_and_resources_closed`.
+- **Security terms now say what they mean** — group 3 of the plain-language
+  pass (#190): `可信调用方`, `防手滑措施`, `调用记录`, `自动维护的代码块`,
+  `safe_mode`'s description, `影响范围` and `被带偏的代理` are rewritten in
+  plain words in both READMEs, `SECURITY.md`, the threat model, the error-code
+  guide, the ICEV workflow card, code comments and docstrings, and the tests
+  that describe them. The earlier and later groups' terms are untouched. A
+  handful of operator-visible strings changed wording only, with no change to
+  codes, fields or control flow: `maya_setup_guide`'s confirm hint, the
+  fallback install guide and the agent guide now say "managed block" or
+  这段代码块 where they used the retired word for that block, and the asset
+  polycount suggestion says the decision is written to the call record instead
+  of "audited". No public tool name, function name,
+  parameter name or error code changed. `llms.txt` was not hand-edited:
+  `check_llms_txt.py --write` reports the registry already matches, because no
+  tool description's first sentence changed. Evidence:
+  `tests/test_pipeline.py::TestStrictPolicyMode::test_read_only_surface_is_unaffected`,
+  `tests/test_pipeline.py::TestSafeModeGate::test_rule_matrix_rejects_before_dispatch`,
+  `tests/test_polyhaven.py::TestGuards::test_url_whitelist_rejects_foreign_host`,
+  `tests/test_security.py::TestAuditDualWrite::test_failed_write_still_logs_and_recovers`.
+- **Engineering and CI terms now say what they mean** — group 4 of the
+  plain-language pass (#191): `假 Maya 测试层`, `真机 Maya 测试`,
+  `改完复原`, `两种出错返回`, `需要人确认的事`, `只降不升的预算`,
+  `只减不增的检查`, `暂时没接上的代码`, `人工验收清单`, `真机 cmds 清单`,
+  `单文件大模块`, `统一入口` and `Boundary: 一句` are rewritten in plain
+  words in `AGENTS.md`, `CONTRIBUTING.md`, `docs/testing.md`,
+  `docs/threat-model.md`, `docs/visual-callform-matrix.md`,
+  `docs/guide/error-codes.md`,
+  `docs/upstream-issue-status.md`, `docs/upstream-issue-response-drafts.md`,
+  the CI script comments and messages, the CI workflow step names, the
+  pre-commit comments, `pyproject.toml` comments and marker descriptions, and
+  the comments and docstrings in `src/` and `tests/` that describe them.
+  Behaviour is unchanged: no public tool name, function name, parameter name,
+  error code, file name, gate id or pytest marker changed. Four CI message
+  strings were reworded: three where no test pinned the text, and the
+  derivation-floor message, whose test moved with it.
+  `llms.txt` was not hand-edited: no tool description's first sentence
+  changed, and the generator reports it still matches the registry. Evidence:
+  `tests/test_check_monolith_budget.py::test_repo_monolith_within_budget`,
+  `tests/test_check_ruff_budget.py::test_below_budget_passes_ratchet_hint`,
+  `tests/test_presence_baseline.py::test_stub_cmds_functions_exist_in_real_maya`.
+- **Defect record #115 no longer reads as open work** — the fix had landed as
+  `2f8d51e` (PR #138, merge `894f6ae`) while the ticket stayed open, because
+  the closing keyword lived in the child ticket's body and never reached a
+  pull-request description; #115 now carries an evidence comment naming that
+  merge commit and pull request, the recurrence cause, and the regression
+  nodes behind each of its six cases, and is closed as completed. The
+  original body stays byte-identical — the correction is the record, not the
+  prose. Evidence — the six nodes tabulated in that comment:
+  `tests/test_validator_module.py::TestRegistration::test_a_strip_that_raises_is_answered_not_escaped`,
+  `tests/test_validator_module.py::TestRegistration::test_a_family_strip_that_raises_is_answered_not_escaped`,
+  `tests/test_validator_module.py::TestRegistration::test_truthiness_of_a_stripped_name_is_answered_not_escaped`,
+  `tests/test_validator_module.py::TestRegistration::test_a_severity_whose_equality_raises_is_answered_not_escaped`,
+  `tests/test_validator_module.py::TestRegistration::test_a_weight_whose_float_raises_an_ordinary_exception_is_answered`,
+  and `tests/test_validator_module.py::TestRegistration::test_the_echoed_message_is_plain_str`.
+- **The stale-doc-line rule points at a table that exists** — the house rule
+  sent readers to a glossary entry (「文档传播矩阵」) that no commit of
+  `GLOSSARY.md` ever carried; it now points at the cross-module dependency
+  table in the same document — the real propagation matrix — instead of
+  growing the glossary to satisfy a workflow rule. Evidence:
+  `3a8bc13:CONTRIBUTING.md:24`.
+- **The session-lifecycle anchor claim now says what is true** — the rule
+  file called `docs/guide/session-lifecycle.md` machine-verified while the
+  page itself says no machine checks it and the checker that once did left
+  with the governance layer; the row now states that the page is prose, its
+  eight `path::symbol` anchors are hand-maintained, no gate resolves them,
+  and all eight currently resolve — a declaration, not a check. Evidence:
+  `3a8bc13:CONTRIBUTING.md:51`.
+- **The gate registry header no longer describes classes and fields the file
+  does not carry** — its note claimed five bound classes, a
+  warning-to-blocking flip condition and a residual-blind-spot disclosure the
+  registry does not record; it now describes the bound-classes map its
+  entries actually use, the veto standing and pin obligation each class
+  carries, and the places disclosures actually sit (the per-entry exemption
+  field and the notes some entries carry). The two checker docstrings that
+  attributed that disclosure to the registry now attribute it to the checkers
+  themselves. Evidence: `dfbc572:.github/gate-registry.yaml:3`,
+  `dfbc572:.github/scripts/check_gate_registry.py:53`,
+  `dfbc572:.github/scripts/check_doc_claims.py:30`.
+- **The real-Maya runbook says which artifact paths it actually holds** — the
+  per-frame `Artifact Destination` fields named probe files that git has
+  never held at any commit, so a maintainer running the manual frame by frame
+  went looking for blobs that do not exist; a front-matter banner now states
+  that those paths record the naming planned at the time, names the probe
+  files that did land, and points at the record that holds the window's real
+  evidence (`docs/evidence/real-maya-window-2026-09-30.md`). The body —
+  acceptance cards, expectations, escape hatches — stays untouched.
+  Evidence: `b5e35cf:docs/reference/real-maya-runbook.md:9`.
+- **The upstream-status page says it is hand-maintained** — the header
+  claimed the table was regenerated from the same facts, but no generator
+  exists: nothing under `.github/`, `src/` or `tests/` references the page,
+  so nothing keeps it current. The sentence now says hand-maintained;
+  ownership and the disclosed fork relationship are unchanged. Evidence:
+  `dfbc572:docs/upstream-issue-status.md:10`.
+- **The distribution ledger's validation path names a mechanism that exists** —
+  the Registry publish section's obligation pointed at row 10 of a
+  release-preflight checklist that left with the retired ADR layer and is not
+  in this repository; the obligation now pointed at the section's own dated
+  publish records — the real carrier, written at each publish — and the
+  retired row's provenance was stated once so a reader knows where it went.
+  Evidence: `dfbc572:docs/distribution-surfaces.md:58` and
+  `dfbc572:docs/distribution-surfaces.md:65`.
+- **The documented check commands now run the way CI runs them** — both rule
+  files handed contributors commands that come back red when copied:
+  `AGENTS.md`'s `&&` chain short-circuits before the type-check once the
+  tree's lint findings exit non-zero, and `CONTRIBUTING.md` paired a bare
+  lint invocation that exits red with a pipe that swallows the type-check's
+  raw non-zero exit. Both now describe the two passes CI actually performs:
+  a lint report written without failing the shell, compared against the
+  per-rule budget, and a type-check whose raw exit is expected to be
+  non-zero, filtered against the baseline with a crash kept red. Evidence:
+  `32dad67:AGENTS.md:9` and `3a8bc13:CONTRIBUTING.md:14`.
+- **The three budget files are described per file, not as a family** —
+  `AGENTS.md` called the ruff, big-file and mypy baselines "regenerated
+  archives", which is true of only one of them and contradicted how
+  `CONTRIBUTING.md` describes their upkeep; the agent file now states what is
+  true: CI reads all three and never writes them, `mypy-baseline.txt` is
+  regenerated by its sync tool, and the lint budget and the big-file line cap are
+  maintained by hand and may be tightened in the pull request that earns it.
+  (The mypy baseline was retired in #258; the agent file now states the
+  strict zero-error rule and names the two remaining budget files.)
+  Evidence: `32dad67:AGENTS.md:20`.
+- **The two developer FIXMEs read as known limitations** — each comment kept
+  the reason the current shape exists and stopped promising a refactor: the
+  bootstrap source ships as one whole self-contained file because the port
+  execs source text on its own, and bootstrap refuses a non-Python port
+  because every payload it sends is bare Python. No ticket, owner or schedule
+  was opened for either. Evidence:
+  `src/maya_mcp_server/bootstrap.py::get_bootstrap_code` and
+  `src/maya_mcp_server/client.py::MayaClient::_bootstrap`.
+
 ### Removed
 
+- **Three retired documents leave the historical shelf** — group 5 of the
+  plain-language pass (#192). `docs/distribution-surfaces.md` was deleted
+  after its 2026-10-25 and 2026-10-28 Registry publish records moved to
+  `docs/reference/release-prep.md`; the two GLOSSARY entries it cited
+  (`收录/叙事双轨` and `收录面三态判置`) never existed and went with the file.
+  `docs/reference/audit-r3.txt` and `docs/reference/2026-09-22-audit.md` were
+  deleted too: nothing in the tree linked to either. Historical bodies were
+  not rewritten — the runbook gained a plain summary above its unchanged body.
+  Recovery for each path is `git show bf06a54:<path>`. Evidence:
+  `tools/check_plain_language.py` exits 0 with no old words found.
 - **Migration-shape gate** — the prose-integrity gate script and its 32-test
   file left together with the gate's registry entry, its CI step, and the
   steering/domain-doc prose that described its two-revision semantics, so the
@@ -43,7 +611,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hand-maintained, no gate resolves its anchors, and it sits outside the
   doc-claims gate's surfaces — the same ruling the rule files already carry.
   Every anchor node the page names still collects and passes. Broken version:
-  0.7.0; fixed version: [Unreleased]. Evidence — the 11 nodes pinning the
+  0.7.0; fixed version: 0.8.0. Evidence — the 11 nodes pinning the
   page's 12 codes, each collectible and passing:
   `tests/test_security.py::TestErrorCodeContract::test_base_pipeline_error_carries_pipeline_error`,
   `tests/test_pipeline.py::TestPipelineValidation::test_bad_session_key_rejected`,
@@ -632,7 +1200,7 @@ executed and its results are now in-repo, machine-readable form.
   `docs/distribution-surfaces.md` tracking listing-surface three-state
   registrations (actionable, passive-observation-with-trigger, structural-rejection)
   alongside 30-day post-publish verification obligations.
-  Evidence: `docs/distribution-surfaces.md:1`.
+  Evidence: `dfbc572:docs/distribution-surfaces.md:1`.
 
 ### Changed
 

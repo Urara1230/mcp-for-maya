@@ -26,10 +26,20 @@ class TestFormatSceneCos:
             "unit": "cm",
             "up_axis": "y",
         }
-        result = format_scene_cos(scene)
+        result = format_scene_cos(scene, scene_modified=False)
         assert "SCENE[1obj, 0zones]" in result
         assert "UNIT=cm UP=y" in result
         assert "wall_n[mesh]" in result
+
+    def test_modified_flag_reads_y_when_the_scene_changed(self):
+        """The header marker follows the flag, in both states, every time."""
+        scene = {"objects": [], "stats": {}, "unit": "cm", "up_axis": "y"}
+
+        clean = format_scene_cos(scene, scene_modified=False)
+        changed = format_scene_cos(scene, scene_modified=True)
+
+        assert clean.splitlines()[0].endswith("MODIFIED=n")
+        assert changed.splitlines()[0].endswith("MODIFIED=y")
 
     def test_with_zones(self):
         """Objects grouped by zones."""
@@ -46,7 +56,7 @@ class TestFormatSceneCos:
             {"name": "shell", "objects": ["wall_1"], "center": [50, 50, 50], "object_count": 1},
             {"name": "display", "objects": ["shelf_1"], "center": [250, 25, 25], "object_count": 1},
         ]
-        result = format_scene_cos(scene, zones=zones)
+        result = format_scene_cos(scene, zones=zones, scene_modified=False)
         assert "SHELL" in result
         assert "DISPLAY" in result
 
@@ -57,7 +67,7 @@ class TestFormatSceneCos:
             for i in range(100)
         ]
         scene = {"objects": objects, "stats": {"total": 100}, "unit": "cm", "up_axis": "y"}
-        result = format_scene_cos(scene, max_objects=10)
+        result = format_scene_cos(scene, max_objects=10, scene_modified=False)
         assert "90 more objects" in result
 
     def test_bbox_dimensions(self):
@@ -70,7 +80,7 @@ class TestFormatSceneCos:
             "unit": "cm",
             "up_axis": "y",
         }
-        result = format_scene_cos(scene)
+        result = format_scene_cos(scene, scene_modified=False)
         assert "200x300x100" in result
 
     def test_child_count(self):
@@ -83,7 +93,7 @@ class TestFormatSceneCos:
             "unit": "cm",
             "up_axis": "y",
         }
-        result = format_scene_cos(scene)
+        result = format_scene_cos(scene, scene_modified=False)
         assert "[5ch]" in result
 
 
@@ -105,6 +115,14 @@ class TestFormatInspectCos:
         assert "INSPECT: wall_n[mesh]@(100,0,500)" in result
         assert "MAT: mat_dark" in result
         assert "24v 6f" in result
+
+    def test_cm_inspect_keeps_no_unit_suffix(self):
+        obj = {"name": "a", "type": "mesh", "position": [0, 0, 0], "unit": "cm"}
+        assert "UNIT=" not in format_inspect_cos(obj)
+
+    def test_metre_inspect_names_the_unit(self):
+        obj = {"name": "a", "type": "mesh", "position": [0, 0, 0], "unit": "m"}
+        assert "INSPECT: a[mesh]@(0,0,0) UNIT=m" in format_inspect_cos(obj)
 
     def test_with_neighbors(self):
         """Neighbors shown with distances."""
@@ -220,3 +238,17 @@ class TestFormatZoneMapCos:
         assert "ZONES[2]" in result
         assert "entrance: 5obj" in result
         assert "display: 10obj" in result
+        assert "UNIT=" not in result
+
+    def test_converted_zone_names_the_unit(self):
+        zones = [
+            {
+                "name": "entrance",
+                "object_count": 1,
+                "center": [2.5, 0.5, 0.5],
+                "pattern_matched": "entrance",
+                "unit": "m",
+            }
+        ]
+        result = format_zone_map_cos(zones)
+        assert "entrance: 1obj @(2.5,0.5,0.5) [entrance] UNIT=m" in result

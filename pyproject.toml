@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-for-maya"
-version = "0.7.0"
+version = "0.8.0"
 description = "MCP server giving AI agents spatial awareness of Autodesk Maya scenes"
 readme = "README.md"
 license = "MIT"
@@ -18,6 +18,7 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Multimedia :: Graphics :: 3D Modeling",
 ]
 dependencies = [
@@ -42,10 +43,9 @@ dev = [
     "pytest-cov>=4.0.0",
     "pytest-mock>=3.0.0",
     "ruff>=0.1.0",
-    "mypy==2.3.1",
-    "mypy-baseline==0.7.4",
+    "mypy==2.4.1",
     "types-maya-strict==2025.0.6",
-    "types-psutil==7.2.2.20260906",
+    "types-psutil==7.2.2.20261122",
     "PySide6",
     "types-PySide6==6.10.3.0",
     "pre-commit>=4.0.0",
@@ -69,8 +69,8 @@ exclude = [".github"]
 packages = ["src/maya_mcp_server"]
 
 [tool.pytest.ini_options]
-# D-111 warnings ratchet: warnings escalate to errors. The exemption list
-# is a ratchet — entries may only be REMOVED once their trigger fires,
+# D-111 warnings policy: warnings escalate to errors. The exemption list
+# may only shrink — entries are REMOVED once their trigger fires,
 # never added silently (each carries its removal trigger + evidence).
 filterwarnings = [
     "error",
@@ -93,7 +93,7 @@ filterwarnings = [
 # D-117 redeemed (T-27b): trigger verified 2026-09-27 — uv.lock pins
 # pytest 9.1.1 and every CI cell installs the same lock via
 # `uv sync --frozen`, so all 4 cells resolve pytest >=9.1. The
-# warnings-as-errors native ratchet slot is now armed: the suite
+# warnings-as-errors native slot is now armed: the suite
 # fails when any warning escapes the filterwarnings=error wall
 # (collection-phase warnings included).
 max_warnings = 0
@@ -105,8 +105,14 @@ addopts = "--strict-markers"
 markers = [
     "mayapy: requires a real Maya interpreter (mayapy) — local manual tier, never CI",
     "gui: requires a live Maya GUI session (MAYA_MCP_GUI_ADDR or :7001) — manual tier, real asserts (D-049a)",
-    "human_verify: manual checklist skeletons — prints steps, never asserts, always skips (D-049a)",
+    "human_verify: manual checklists — prints steps, never asserts, always skips (D-049a)",
 ]
+
+[tool.coverage.run]
+# no omit: the separate _mcp_scene files (zone geometry etc.) are never
+# imported as files — coverage credits their lines to the
+# maya_scene_module.py payload filename the stub execs, so there is nothing
+# to exclude here. (#217 wired the former zone-geometry omit away.)
 
 [tool.ruff]
 line-length = 100
@@ -121,7 +127,7 @@ force-single-line = false
 lines-after-imports = 2
 
 [tool.ruff.lint.per-file-ignores]
-# The maya stub must mirror Maya's camelCase API surface verbatim
+# The Maya fake must mirror Maya's camelCase API surface verbatim
 "tests/maya_stub/**" = ["N802", "N803", "N806", "N815", "F401"]
 # Showcase scene generators: Maya-domain idioms — module aliases (K/MV),
 # uppercase dim locals (H/R/L/PY/DY), terse one-line guards
@@ -130,6 +136,6 @@ lines-after-imports = 2
 [tool.mypy]
 python_version = "3.10"
 strict = true
-# ratchet pawls: unused ignores/config entries must surface immediately
+# unused ignores/config entries must surface immediately
 warn_unused_ignores = true
 warn_unused_configs = true

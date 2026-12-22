@@ -1,6 +1,6 @@
 {
   "schema": "gate-registry/1",
-  "note": "JSON-syntax YAML (YAML 1.2 is a strict superset of JSON): stdlib-only consumption via json.loads, no PyYAML. THE PIN REGISTRY (D-215). It is an INDEX VIEW, never a second source of expected values: expected_sources only POINTS at where an expectation is derived (path or path::symbol) and deliberately copies no value out of it. HAND-AUTHORED per D-215 -- no script may generate or rewrite this file; .github/scripts/check_gate_registry.py only reads it and reports the set difference against the machine enumeration of .github/scripts/*.py. It records five bound classes, a warning-to-blocking flip condition, the residual-blind-spot disclosure, and the exemption discipline; keep the machine-read surface small enough to review by eye.",
+  "note": "JSON-syntax YAML (YAML 1.2 is a strict superset of JSON): stdlib-only consumption via json.loads, no PyYAML. THE PIN REGISTRY (D-215). It is an INDEX VIEW, never a second source of expected values: expected_sources only POINTS at where an expectation is derived (path or path::symbol) and deliberately copies no value out of it. HAND-AUTHORED per D-215 -- no script may generate or rewrite this file; .github/scripts/check_gate_registry.py only reads it and reports the set difference against the machine enumeration of .github/scripts/*.py. Its bound_classes map names the classes its entries use and states each class's veto standing and pin obligation; the disclosures sit where they are raised -- the per-entry exemption field, and the notes some entries carry; keep the machine-read surface small enough to review by eye.",
   "bound_classes": {
     "gate": "CI-blocking decision gate. Full D-212 tier-1 obligation: external derivation plus at least one resolving pin, and it must actually be wired into a workflow or the checker reports verdict drift.",
     "manual_preflight": "A human-run preflight row. Exempt from machine pins but carries the D-082 7 evidence-pointer obligation (environment + exit code + artifact path triple).",
@@ -20,6 +20,41 @@
         "tests/test_check_assets_append_only.py::test_rename_fails_via_expanded_delete"
       ],
       "exemption": null
+    },
+    {
+      "gate_id": "check_ci_wiring",
+      "bound_class": "gate",
+      "expected_sources": [
+        "docs/ci-wiring.md"
+      ],
+      "pin_node_ids": [
+        "tests/test_check_ci_wiring.py::test_the_real_workflow_is_clean",
+        "tests/test_check_ci_wiring.py::test_a_missing_mypy_and_its_aggregate_need_is_red",
+        "tests/test_check_ci_wiring.py::test_findings_are_blocking_with_no_opt_out"
+      ],
+      "exemption": null
+    },
+    {
+      "gate_id": "run_mypy_gate",
+      "bound_class": "gate",
+      "expected_sources": [
+        "pyproject.toml::tool.mypy"
+      ],
+      "pin_node_ids": [
+        "tests/test_run_mypy_gate.py::test_a_clean_run_is_green",
+        "tests/test_run_mypy_gate.py::test_a_well_formed_type_error_report_is_red",
+        "tests/test_run_mypy_gate.py::test_a_new_source_module_is_included_automatically",
+        "tests/test_run_mypy_gate.py::test_empty_report_with_zero_exit_is_red",
+        "tests/test_run_mypy_gate.py::test_empty_report_with_error_exit_is_red",
+        "tests/test_run_mypy_gate.py::test_garbage_report_with_zero_exit_is_red",
+        "tests/test_run_mypy_gate.py::test_garbage_report_with_error_exit_is_red",
+        "tests/test_run_mypy_gate.py::test_a_crashed_checker_is_red_with_evidence",
+        "tests/test_run_mypy_gate.py::test_an_excluded_module_is_red",
+        "tests/test_run_mypy_gate.py::test_removing_strict_is_red",
+        "tests/test_run_mypy_gate.py::test_cli_green_control_runs_real_mypy_over_this_repo"
+      ],
+      "exemption": null,
+      "note": "Issue #226, under #221, updated by #258: the mypy CI job runs mypy THROUGH this gate, so the exit code alone never decides the verdict. Since #258 the historic baseline is retired: unfiltered strict mypy over src/ must exit 0, and a well-formed error report is a hard type_fault red with its first errors carried as evidence. The gate still fails closed on an empty or garbage report (the exact hole #214 measured), on a checker crash (exit code and stderr recorded as evidence), on a summary count disagreeing with the report body, on a module dropping out of the checked src/ scope (live enumeration, no pinned file count) and on a weakened strict trio. A mypy-baseline filter config table is refused as a reintroduction tripwire. SCOPE LIMITS, stated so nobody reads more into it: the strict-trio guard reads the first [tool.mypy] table as text with a WHITELIST -- only the required trio plus python_version may appear; explicit strict sub-flags, global suppression flags (ignore_errors, disable_error_code), stage-skipping flags (measured: semantic_analysis_only) and ANY mypy overrides table are refused outright, and allowing a new key requires editing this gate; a mypy: error on stderr is a config fault (mypy can log a config-parsing error and continue on defaults with a healthy exit code); a broad ignore mypy actually uses stays a review decision; the scope comparison counts files, not identities (an exclusion balanced by another inflated count could pass), and src/ holds no .pyi stubs today -- if stubs are added, the enumeration rule must be aligned with mypy's discovery rules; a wholesale faked report with a consistent checked count is not detectable at this layer."
     },
     {
       "gate_id": "check_doc_claims",

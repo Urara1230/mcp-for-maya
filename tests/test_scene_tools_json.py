@@ -1,6 +1,6 @@
 """T-02 regression tests: tool-layer JSON serialization + error passthrough.
 
-The ExecClient executes the code scene_tools generates against the stub-bound
+The ExecClient executes the code scene_tools generates against the fake-bound
 _mcp_scene module using the REAL helper result-capture transform — so these
 tests exercise the full chain: arg serialization -> generated code ->
 Maya-side module -> returned dict.
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -20,13 +21,14 @@ from maya_mcp_server.maya_mcp_helper import prepare_code_for_result_capture
 from maya_mcp_server.scene_tools import (
     _caches,
     _injected_sessions,
+    get_zone_geometry,
     register_scene_tools,
 )
 from maya_mcp_server.types import CommandResponse, OutputBuffer, ResultType
 
 
 class ExecClient:
-    """Fake client: runs generated code on the stub scene module."""
+    """Fake client: runs generated code on the fake scene module."""
 
     def __init__(self, module):
         self.module = module
@@ -367,3 +369,282 @@ class TestChecksArgumentShape:
 
         assert "checks" in seen, "the Maya-side entry point was never called - re-aim this pin"
         assert seen["checks"] == ["overlaps", "conflicts"]
+
+
+# ------------------------------------------------------------
+# Issue #176: internal zone-geometry host helper, no new MCP tool
+# ------------------------------------------------------------
+
+
+class TestZoneGeometryHostHelper:
+    async def test_helper_reads_fresh_geometry_through_the_scene_module(self, tools):
+        tools.env.scene.add_mesh("GEO_shelf_a", bbox_min=(0, 0, 0), bbox_max=(4, 2, 1), t=(0, 0, 0))
+
+        first = await get_zone_geometry(tools.client)
+        tools.env.cmds.move(10, 0, 0, "GEO_shelf_a")
+        second = await get_zone_geometry(tools.client)
+
+        assert first["zones"][0]["bbox_min"] == [0, 0, 0]
+        assert second["zones"][0]["bbox_min"] == [10, 0, 0]
+        assert second["zones"][0]["size"] == [4, 2, 1]
+        assert "get_zone_geometry" in tools.client.calls[-1]
+        assert not _caches, "geometry must not be cached by this helper"
+
+    async def test_helper_passes_domain_errors_through(self, tools, monkeypatch):
+        error = {"error": {"code": "query_failed", "message": "bbox unreadable"}}
+        monkeypatch.setattr(tools.env.module, "get_zone_geometry", lambda: error)
+
+        assert await get_zone_geometry(tools.client) == error
+
+    async def test_helper_raises_on_maya_execution_error(self, tools):
+        from maya_mcp_server.client import MayaExecutionError
+
+        with pytest.raises(MayaExecutionError, match="kaboom"):
+            await get_zone_geometry(ErrorClient(tools.env.module))
+
+    @pytest.mark.parametrize("format", ["json", "cos"])
+    async def test_default_scene_plan_bytes_do_not_use_the_helper(self, tools, monkeypatch, format):
+        tools.env.scene.add_mesh("GEO_shelf_a", t=(10, 0, 0))
+        tools.env.scene.add_mesh("GEO_door_a", t=(0, 0, 10))
+        expected = await tools.fns["scene_plan"](format=format)
+
+        def should_not_run():
+            raise AssertionError("scene_plan's default path must not read zone geometry")
+
+        monkeypatch.setattr(tools.env.module, "get_zone_geometry", should_not_run)
+        actual = await tools.fns["scene_plan"](format=format)
+
+        assert actual.encode("utf-8") == expected.encode("utf-8")
+        assert "get_zone_geometry" not in tools.client.calls[-1]
+        assert "scene_plan" in tools.client.calls[-1]
+
+
+# ------------------------------------------------------------
+# Issue #206: the unsaved-changes flag is reported, read fresh, never cached
+# ------------------------------------------------------------
+
+
+class TestSceneModifiedFlag:
+    """Tool-facing contract only: the field exists, its value is right, and
+    the object-list cache can never hide a later change."""
+
+    async def test_json_flag_is_false_on_a_clean_scene(self, tools):
+        tools.env.scene.add_mesh("GEO_a")
+        tools.env.scene.modified = False  # a save would clear it in real Maya
+
+        out = await tools.fns["scene_snapshot"](format="json")
+
+        assert json.loads(out)["scene_modified"] is False
+
+    async def test_json_flag_is_true_after_the_scene_changes(self, tools):
+        tools.env.scene.modified = False
+        await tools.fns["scene_snapshot"](format="json")
+        tools.env.scene.modified = True
+
+        out = await tools.fns["scene_snapshot"](format="json")
+
+        assert json.loads(out)["scene_modified"] is True
+
+    async def test_cos_header_writes_the_flag_in_both_states(self, tools):
+        tools.env.scene.modified = False
+        clean = await tools.fns["scene_snapshot"]()
+        tools.env.scene.modified = True
+        changed = await tools.fns["scene_snapshot"]()
+
+        assert clean.splitlines()[0].endswith("MODIFIED=n")
+        assert changed.splitlines()[0].endswith("MODIFIED=y")
+
+    async def test_cached_object_list_does_not_hide_a_later_change(self, tools):
+        tools.env.scene.add_mesh("GEO_a")
+        tools.env.scene.modified = False
+        await tools.fns["scene_snapshot"](format="json")  # object list now cached
+
+        tools.env.scene.modified = True
+        out = await tools.fns["scene_snapshot"](format="json")
+
+        assert json.loads(out)["scene_modified"] is True
+        graph_calls = [code for code in tools.client.calls if "get_scene_graph" in code]
+        assert len(graph_calls) == 1, "the object list should still come from the cache"
+
+    async def test_an_unreadable_flag_is_not_reported_as_clean(self, tools, monkeypatch):
+        def unreadable():
+            raise RuntimeError("flag unreadable")
+
+        monkeypatch.setattr(tools.env.module, "get_scene_modified", unreadable)
+
+        with pytest.raises(RuntimeError, match="flag unreadable"):
+            await tools.fns["scene_snapshot"](format="json")
+
+    async def test_a_payload_without_the_flag_is_not_reported_as_clean(self, tools, monkeypatch):
+        monkeypatch.setattr(tools.env.module, "get_scene_modified", lambda: {})
+
+        with pytest.raises(RuntimeError, match="unsaved-changes flag"):
+            await tools.fns["scene_snapshot"](format="json")
+
+
+class TestRollbackSceneModifiedBefore:
+    """scene_rollback reports the state from before the scene was switched,
+    and the copy written just before the switch is still a real file."""
+
+    async def _scene_with_one_checkpoint(self, tools, tmp_path):
+        """Real .ma on disk, plus a scene that has moved on since."""
+        tools.env.scene.scene_path = str(tmp_path / "shot.ma")
+        tools.env.scene.add_mesh("GEO_a")
+        saved = json.loads(await tools.fns["scene_checkpoint"](name="v1"))
+        assert "error" not in saved, saved
+
+    async def test_clean_scene_reports_false(self, tools, tmp_path):
+        await self._scene_with_one_checkpoint(tools, tmp_path)
+        tools.env.scene.modified = False  # what a save would leave behind
+
+        res = json.loads(await tools.fns["scene_rollback"](filename="cp_v1.ma"))
+
+        assert res["success"] is True, res
+        assert res["scene_modified_before"] is False
+
+    async def test_changed_scene_reports_true_and_writes_the_copy(self, tools, tmp_path):
+        await self._scene_with_one_checkpoint(tools, tmp_path)
+        tools.env.scene.add_mesh("GEO_wip")
+
+        res = json.loads(await tools.fns["scene_rollback"](filename="cp_v1.ma"))
+
+        assert res["success"] is True, res
+        assert res["scene_modified_before"] is True
+        assert os.path.exists(res["safety_snapshot"]), (
+            f"the copy taken before the switch must be on disk: {res['safety_snapshot']}"
+        )
+
+    async def test_the_object_cache_never_hides_a_later_change(self, tools, tmp_path):
+        await self._scene_with_one_checkpoint(tools, tmp_path)
+        tools.env.scene.modified = False
+        await tools.fns["scene_snapshot"](format="json")  # fills the scene caches
+
+        tools.env.scene.modified = True
+        res = json.loads(await tools.fns["scene_rollback"](filename="cp_v1.ma"))
+
+        assert res["scene_modified_before"] is True
+
+    async def test_discard_flag_does_not_move_the_reported_state(self, tools, tmp_path):
+        await self._scene_with_one_checkpoint(tools, tmp_path)
+        tools.env.scene.add_mesh("GEO_wip")
+
+        res = json.loads(
+            await tools.fns["scene_rollback"](filename="cp_v1.ma", discard_current_state=True)
+        )
+
+        assert res["success"] is True, res
+        assert res["scene_modified_before"] is True
+        assert res["safety_snapshot"] != "skipped_by_user", (
+            "discard_current_state keeps its old meaning: the save still happens"
+        )
+        assert "warning" in res
+
+    async def test_an_unreadable_flag_stops_before_anything_opens(self, tools, monkeypatch):
+        opened = []
+        monkeypatch.setattr(
+            tools.env.module,
+            "rollback_to_checkpoint",
+            lambda *args, **kwargs: opened.append(args) or {"success": True},
+        )
+        monkeypatch.setattr(tools.env.module, "get_scene_modified", lambda: {})
+
+        with pytest.raises(RuntimeError, match="unsaved-changes flag"):
+            await tools.fns["scene_rollback"](filename="cp_x.ma")
+
+        assert opened == [], "a flag nobody could read must not be guessed at, and must stop first"
+
+
+# ------------------------------------------------------------
+# #271: tool payloads declare the working unit, so every length
+# they report has to leave OpenMaya's internal centimetres.
+# ------------------------------------------------------------
+
+
+class TestToolWorkingUnitOutput:
+    async def test_scene_snapshot_json_uses_working_unit(self, tools):
+        scene = tools.env.scene
+        scene.linear_unit = "m"
+        scene.add_mesh("GEO_door", bbox_min=(-65, -110, -6), bbox_max=(65, 110, 6))
+        scene.add_mesh("GEO_door_b", bbox_min=(-65, -110, -6), bbox_max=(65, 110, 6), t=(200, 0, 0))
+
+        res = json.loads(await tools.fns["scene_snapshot"](format="json"))
+        door = next(obj for obj in res["scene"]["objects"] if obj["n"] == "GEO_door")
+        door_b = next(obj for obj in res["scene"]["objects"] if obj["n"] == "GEO_door_b")
+        entrance = next(zone for zone in res["zones"] if zone["name"] == "entrance")
+
+        assert res["scene"]["unit"] == "m"
+        assert door["p"] == pytest.approx([0.0, 0.0, 0.0])
+        assert door["b"] == pytest.approx([-0.65, -1.1, -0.06, 0.65, 1.1, 0.06])
+        assert door_b["p"] == pytest.approx([2.0, 0.0, 0.0])
+        assert door_b["b"] == pytest.approx([1.35, -1.1, -0.06, 2.65, 1.1, 0.06])
+        assert entrance["center"] == pytest.approx([1.0, 0.0, 0.0])
+
+    async def test_scene_inspect_json_uses_working_unit(self, tools):
+        scene = tools.env.scene
+        scene.linear_unit = "m"
+        scene.add_mesh("GEO_door", bbox_min=(-65, -110, -6), bbox_max=(65, 110, 6))
+        scene.add_mesh("GEO_other", bbox_min=(0, 0, 0), bbox_max=(10, 10, 10), t=(100, 0, 0))
+
+        res = json.loads(
+            await tools.fns["scene_inspect"](
+                target="GEO_door", include_neighbors=True, format="json"
+            )
+        )
+        obj = res["object"]
+
+        assert obj["unit"] == "m"
+        assert obj["position"] == pytest.approx([0.0, 0.0, 0.0])
+        assert obj["bbox"]["min"] == pytest.approx([-0.65, -1.1, -0.06])
+        assert obj["bbox"]["max"] == pytest.approx([0.65, 1.1, 0.06])
+        assert obj["size"] == pytest.approx([1.3, 2.2, 0.12])
+        neighbor = next(item for item in res["neighbors"] if item["name"] == "GEO_other")
+        assert neighbor["distance"] == pytest.approx(1.0)
+
+        other = json.loads(await tools.fns["scene_inspect"](target="GEO_other", format="json"))
+        assert other["object"]["position"] == pytest.approx([1.0, 0.0, 0.0])
+
+    async def test_scene_inspect_rebuilds_neighbor_distances_after_a_unit_change(self, tools):
+        scene = tools.env.scene
+        scene.linear_unit = "m"
+        scene.add_mesh("GEO_door", bbox_min=(0, 0, 0), bbox_max=(50, 50, 50))
+        scene.add_mesh("GEO_other", bbox_min=(0, 0, 0), bbox_max=(50, 50, 50), t=(100, 0, 0))
+
+        metre = json.loads(
+            await tools.fns["scene_inspect"](
+                target="GEO_door", include_neighbors=True, format="json"
+            )
+        )
+        scene.linear_unit = "cm"
+        centimetre = json.loads(
+            await tools.fns["scene_inspect"](
+                target="GEO_door", include_neighbors=True, format="json"
+            )
+        )
+
+        metre_neighbor = next(item for item in metre["neighbors"] if item["name"] == "GEO_other")
+        cm_neighbor = next(item for item in centimetre["neighbors"] if item["name"] == "GEO_other")
+        assert metre_neighbor["distance"] == pytest.approx(1.0)
+        assert cm_neighbor["distance"] == pytest.approx(100.0)
+
+    async def test_scene_inspect_zone_json_uses_working_unit(self, tools):
+        scene = tools.env.scene
+        scene.linear_unit = "m"
+        scene.add_mesh("GEO_door", bbox_min=(0, 0, 0), bbox_max=(100, 100, 100), t=(200, 0, 0))
+
+        res = json.loads(await tools.fns["scene_inspect"](target="entrance", format="json"))
+
+        assert res["zone"]["center"] == pytest.approx([2.5, 0.5, 0.5])
+        assert res["zone"]["bbox_min"] == pytest.approx([2.0, 0.0, 0.0])
+        assert res["zone"]["bbox_max"] == pytest.approx([3.0, 1.0, 1.0])
+        assert res["zone"]["unit"] == "m"
+
+    async def test_scene_inspect_cos_names_a_converted_unit(self, tools):
+        scene = tools.env.scene
+        scene.linear_unit = "m"
+        scene.add_mesh("GEO_aisle", bbox_min=(0, 0, 0), bbox_max=(100, 100, 100))
+
+        obj_text = await tools.fns["scene_inspect"](target="GEO_aisle", include_neighbors=False)
+        zone_text = await tools.fns["scene_inspect"](target="path")
+
+        assert "UNIT=m" in obj_text
+        assert "UNIT=m" in zone_text

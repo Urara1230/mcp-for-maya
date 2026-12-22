@@ -8,68 +8,22 @@
 
 # mcp-for-maya
 
-> MCP server giving AI agents spatial awareness of Autodesk Maya scenes
+> MCP server that lets AI agents see what is actually in an Autodesk Maya scene
 
 [![CI](https://github.com/Xxx91n/mcp-for-maya/actions/workflows/ci.yml/badge.svg)](https://github.com/Xxx91n/mcp-for-maya/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/mcp-for-maya?cacheSeconds=300)](https://pypi.org/project/mcp-for-maya/) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/urara1230/mcp-for-maya/blob/main/LICENSE) [![Python](https://img.shields.io/pypi/pyversions/mcp-for-maya)](https://pypi.org/project/mcp-for-maya/)
 
-## What Is This
+## What this is
 
-`mcp-for-maya` is a [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that lets LLM agents (Codex, Claude, etc.) directly drive Autodesk Maya for 3D modeling, scene planning, and engineering-grade delivery.
+`mcp-for-maya` is a [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that lets AI agents (such as Codex and Claude) drive Autodesk Maya: build models, plan scenes, and finish production work.
 
-Forked from [chadrik/maya-mcp-server](https://github.com/chadrik/maya-mcp-server), it adds a scene-intelligence layer on top of the upstream connection stack: spatial awareness, deterministic auditing, transactional safety, and a visual loop.
-
-**Key capability:** the agent stops "writing blind" — it can perceive spatial state, materials, and object relationships, then verify changes against engineering rules.
+**Core capability:** AI no longer writes code blind. It can look at scene objects, materials, and how things sit in space at any time, then check its own changes against fixed rules.
 
 > [!WARNING]
-> This server executes arbitrary Python inside Maya — that is a designed capability, not a bug. The built-in validation / rate-limit / audit pipeline is a **safety net for accidents and injected instructions, not a boundary against a malicious client**; the connected agent is trusted. See [docs/threat-model.md](https://github.com/Xxx91n/mcp-for-maya/blob/main/docs/threat-model.md).
-
-<img src="https://raw.githubusercontent.com/Xxx91n/mcp-for-maya/main/.github/assets/section-live-demo.svg" width="100%" alt="Live Demo — captured by the product itself"/>
-
-Every asset below is a real capture produced by this project's own tool chain — no mockups: scenes were built procedurally through `execute_code` / `write_module`, frames rendered through `scene_render_preview`, the audit pair via `scene_review` + `scene_viewport_snapshot`, and the orbit sequence captured frame-by-frame with `playblast` (Maya 2024 GUI session).
-
-| Prompt | Result |
-|---|---|
-| `write_module` → `t20_movement.build()` — "parametric involute gear train caliber: true involute teeth, Geneva-striped plates, blue-steel screws, ruby jewels, spiral hairspring" | <img src="https://raw.githubusercontent.com/Xxx91n/mcp-for-maya/main/.github/assets/showcase-movement.png" width="440" alt="parametric watch movement: involute gears, Geneva striping, balance + hairspring"/> |
-| `write_module` → `t20_bonsai.build()` — "low-poly L-system bonsai: recursive branching, faceted foliage pads, pot + moss + stones" | <img src="https://raw.githubusercontent.com/Xxx91n/mcp-for-maya/main/.github/assets/showcase-bonsai.png" width="440" alt="low-poly L-system bonsai: recursive branching, foliage pads, pot + moss + stones"/> |
-| `write_module` → `t20_street.build()` — "low-poly corner block: 11 parametric buildings, gable roofs, awnings, street furniture, parked vans" | <img src="https://raw.githubusercontent.com/Xxx91n/mcp-for-maya/main/.github/assets/showcase-street.png" width="440" alt="low-poly street block: 11 parametric buildings, awnings, street furniture"/> |
-| `write_module` → `t20_teapot.build()` — "Utah teapot recreation: revolve-profile body, Bezier tapered spout, ear handle, checkered floor" | <img src="https://raw.githubusercontent.com/Xxx91n/mcp-for-maya/main/.github/assets/showcase-teapot.png" width="440" alt="Utah teapot recreation: lathe body, bezier tapered spout, checkered floor"/> |
-| `scene_review()` on a bench littered with junk → `scene_plan(auto_fix=True)` + cleanup → `scene_review()` again — score **53.7 → 64.2** | <img src="https://raw.githubusercontent.com/Xxx91n/mcp-for-maya/main/.github/assets/audit-before.png" width="215" alt="scene_review before: default-named junk piled on the metrology bench"/><img src="https://raw.githubusercontent.com/Xxx91n/mcp-for-maya/main/.github/assets/audit-after.png" width="215" alt="scene_review after: violations removed, bench restored"/> |
-
-<p align="center"><img src="https://raw.githubusercontent.com/Xxx91n/mcp-for-maya/main/.github/assets/orbit.gif" width="100%" alt="movement orbit — 20 real playblast frames, 120° sweep"/></p>
-
-Reproduce every frame with the scripts in [`.github/assets-src/`](https://github.com/Xxx91n/mcp-for-maya/tree/main/.github/assets-src).
-
-## vs blender-mcp
-
-An honest three-tier comparison with [ahujasid/mcp-for-blender](https://github.com/ahujasid/mcp-for-blender) (measured 2026-09):
-
-| Tier | Contents |
-|------|----------|
-| **Unique to this project** | ICEV enforced workflow (in server instructions), CoS notation output, checkpoint/rollback transactional safety, scene_plan holistic planning (zone mapping + layout suggestions), multi-session management, 11 deterministic audit checks, playblast render preview with metadata |
-| **Unique to blender-mcp** | Asset ecosystem breadth (Sketchfab/Hyper3D/Hunyuan3D), Poly Haven asset source, first-class object CRUD tools, AI-generated-model integrations, community scale |
-| **Shared** | MCP tool surface, viewport screenshot feedback, arbitrary Python execution, local socket connection |
-
-This fork has removed the upstream Poly Haven asset tools (`asset_search` / `asset_import`) so the server makes no outbound network requests. AI generation and first-class object CRUD are explicitly out of scope — the latter is already covered by `execute_code`.
-
-<img src="https://raw.githubusercontent.com/Xxx91n/mcp-for-maya/main/.github/assets/section-capability-matrix.svg" width="100%" alt="Capability Matrix"/>
-
-| Capability | Tools | Notes |
-|------------|-------|-------|
-| 🧊 **Spatial awareness** | `scene_snapshot` `scene_inspect` `scene_measure` | One-call full-scene spatial model; precise distance/overlap/gap measurement |
-| 🎨 **Aesthetic analysis** | `scene_aesthetics` | 5 dimensions: color theory (60-30-10), spatial composition (golden ratio / rule of thirds), proportion & scale (ergonomics), lighting quality (three-point / fill ratio / temperature / decay), visual flow |
-| 🎬 **Camera planning** | `camera_create` `camera_orbit` | 8 industry-standard shot types + orbit animation |
-| 🛡️ **Disaster recovery** | `scene_checkpoint` `scene_rollback` `scene_checkpoint_list` | exportAll in-memory snapshots; rollback explicitly rebinds the original path |
-| 🧠 **Scene planning** | `scene_plan` | Organization health, zone balance, layout suggestions, conflict prevention, natural-language planning |
-| 📋 **Engineering audit** | `scene_review` `scene_validate` `scene_assert` | 11 deterministic checks (0-100 score) + custom constraint validation + state assertions |
-| ⚡ **Code execution** | `execute_code` `write_module` | Run arbitrary Python in Maya / inject reusable modules |
-| 👁️ **Visual loop** | `scene_viewport_snapshot` `scene_render_preview` | WYSIWYG viewport capture + single-frame playblast preview (GUI sessions only) |
-| 🔌 **Session management** | `list_sessions` `add_session` `maya_setup_guide` | Multi-session discovery/attach + connection diagnosis/install/fallback guidance |
-| 📤 **Scene export** | `scene_export` | FBX/OBJ/USD export — whole scene or named objects; format inferred from extension (conflict is an error, never a guess), parent dirs auto-created, overwrite opt-in, selection restored |
-| 🔎 **Scene-graph introspection** | `scene_describe` `scene_nodes` | API-level node self-description (exact type, per-attribute metadata: keyable/connectable/enum/ranges, connection wiring — size-bounded, `*_truncated` disclosure, `limit` up to 1000) + bounded enumeration incl. non-DAG nodes (materials/tool nodes) with `has_more`/`next_cursor` pagination |
-
-23 MCP tools in total.
+> This server runs Python code directly inside Maya by design, not by accident. For details, see [docs/threat-model.md](https://github.com/Xxx91n/mcp-for-maya/blob/main/docs/threat-model.md).
 
 <img src="https://raw.githubusercontent.com/Xxx91n/mcp-for-maya/main/.github/assets/section-quick-start.svg" width="100%" alt="Quick Start"/>
+
+> For live captures and examples, see [docs/assets/showcase.md](https://github.com/Xxx91n/mcp-for-maya/blob/main/docs/assets/showcase.md).
 
 ### 1. Install
 
@@ -77,35 +31,32 @@ This fork has removed the upstream Poly Haven asset tools (`asset_search` / `ass
 # Install from PyPI (recommended)
 pip install mcp-for-maya
 
-# or run straight away with uvx
+# Or run instantly with uvx without installing
 uvx mcp-for-maya
 
-# alternative: install from git with uv
+# Alternative: install directly from git with uv
 uv tool install git+https://github.com/Xxx91n/mcp-for-maya.git
 
-# or clone the source
+# Or install from cloned source
 git clone https://github.com/Xxx91n/mcp-for-maya.git
 cd mcp-for-maya
 pip install -e .
 ```
 
-> [!NOTE]
-> **Three-layer naming**: dist name `mcp-for-maya` (PyPI shelf name) → installs import package `maya_mcp_server` (kept from upstream); script name `mcp-for-maya` (old name `maya-mcp-server` remains as a compat alias). `uvx mcp-for-maya` resolves precisely because the command name matches the dist name.
-
 ### 2. Connect Maya
 
-#### Option A: automatic (recommended)
+#### Option A: Automatic setup (recommended)
 
-With the MCP server running, the agent calls `maya_setup_guide` to walk the connection:
+Once the MCP server is running, the agent automatically calls `maya_setup_guide` to guide you through connecting:
 
-1. Make sure Maya is running
-2. Give the agent any instruction (e.g. "look at my Maya scene")
-3. If unconnected, the agent runs diagnostics and can install `userSetup.py` (idempotent marker-block merge, timestamped backup before writing)
-4. After restarting Maya, the command port opens automatically
+1. Make sure Maya is open
+2. Give the agent any instruction (like "check my Maya scene")
+3. If not connected, the agent runs diagnostics and can install `userSetup.py` (merges safely with backup before writing)
+4. Restart Maya, and the command port opens automatically
 
-#### Option B: manual
+#### Option B: Manual setup
 
-In Maya's Script Editor (Python mode, not MEL):
+Run this in Maya's Script Editor:
 
 ```python
 import maya.cmds as cmds
@@ -113,9 +64,11 @@ import maya.cmds as cmds
 cmds.commandPort(name=":7001", sourceType="python")
 ```
 
-#### Option C: persistent auto-connect
+> **Tip**: Open Script Editor via Maya menu → Windows → General Editors → Script Editor. Make sure the tab language is set to **Python** (not MEL).
 
-Save this as `userSetup.py` in your Maya scripts directory:
+#### Option C: Persistent auto-connect
+
+Save the following code as `userSetup.py` in your Maya scripts folder:
 
 | Platform | Path |
 |----------|------|
@@ -131,30 +84,30 @@ cmds.evalDeferred('cmds.commandPort(name=":7001", sourceType="python")', lowestP
 
 #### Multiple Maya instances
 
-A `commandPort` is a single listening socket bound to one `host:port` — a second instance fails to bind the same port, so **each Maya instance needs its own port**. Typical topology:
+Each `commandPort` binds to a specific `host:port`. A second instance cannot use the same port, so **each Maya instance must use its own port**. Typical layout:
 
 | Maya instance | commandPort | Notes |
 |---------------|-------------|-------|
-| Instance A | `:7001` python | primary |
-| Instance B | `:7002` python | second instance |
-| Instance A | `:7011` mel | MEL port (auto-detected and exempted — no error spam) |
+| Instance A | `:7001` python | Main workspace |
+| Instance B | `:7002` python | Second instance |
+| Instance A | `:7011` mel | MEL port (identified once, then never probed again) |
 
-Run `cmds.commandPort(name=":<port>", sourceType="python")` inside each instance (its Script Editor or its own `userSetup.py`). **Auto-scan** is the primary path — the server periodically enumerates listening Maya ports and bootstraps them; if a session is missed, `add_session(host, port)` is the manual fallback. If scanning probes a non-Maya TCP service on the box, bound the probe set with `MAYA_MCP_INCLUDE_PORTS=7001,7002` (comma-separated, `7005-7010` ranges allowed) or exclude offenders via `MAYA_MCP_EXCLUDE_PORTS=<port>`.
+Run `cmds.commandPort(name=":<port>", sourceType="python")` in each instance's Script Editor (or each one's `userSetup.py`). **Auto-scan** is the primary method — the server regularly scans local Maya listening ports and sets up connections. If an instance is missed, call `add_session(host, port)` manually. If port scanning touches other local TCP services, set `MAYA_MCP_INCLUDE_PORTS=7001,7002` (comma-separated, ranges like `7005-7010` supported) to limit the scan, or use `MAYA_MCP_EXCLUDE_PORTS=<port>` to ignore specific ports.
 
-Note: a `commandPort` does **not** persist across sessions — it dies with Maya; for persistence write it into `userSetup.py` (Option C).
+Note: A `commandPort` **does not persist across sessions** — it closes when Maya quits. To keep it persistent, add it to `userSetup.py` (Option C).
 
 #### Troubleshooting
 
-| Problem | Fix |
-|---------|-----|
-| `list_sessions` returns empty | call `maya_setup_guide(action="diagnose")` |
-| Port in use | close other Maya instances or pick another port |
-| userSetup.py not loading | check it sits in the right scripts dir, restart Maya |
-| Firewall blocks | ensure localhost:7001 is reachable |
-| Second Maya instance not listed | each instance needs its own `commandPort` (same port = bind conflict); if scanning still misses it, call `add_session(host, port)` |
-| Script Editor spams syntax errors | legacy symptom of probing a MEL port — current versions auto-exempt non-Python ports; if it persists, exclude the port via `MAYA_MCP_EXCLUDE_PORTS` |
+| Issue | Solution |
+|-------|----------|
+| `list_sessions` returns empty | Run `maya_setup_guide(action="diagnose")` |
+| Port already in use | Close the other Maya instance or pick another port |
+| userSetup.py does not run | Check that the file is in the right scripts folder, then restart Maya |
+| Blocked by firewall | Make sure localhost:7001 can be accessed locally |
+| Second Maya instance not found | Each instance needs its own port (same port causes bind conflicts); if scanning still misses it, use `add_session(host, port)` |
+| Script Editor spams syntax errors | An older symptom of scanning MEL ports. Current versions identify a non-Python port once and then stop probing it; if it still happens, exclude the port with `MAYA_MCP_EXCLUDE_PORTS` |
 
-### 3. Configure the MCP client
+### 3. Configure your MCP client
 
 Codex `~/.codex/config.toml`:
 
@@ -165,173 +118,208 @@ args = ["mcp-for-maya"]
 tool_timeout_sec = 120
 ```
 
-For the git source use `args = ["--from", "git+https://github.com/Xxx91n/mcp-for-maya.git", "mcp-for-maya"]`; for a source checkout use `command = "python"`, `args = ["-m", "maya_mcp_server"]`, and point `PYTHONPATH` at `<repo>/src` under `env`.
+For git source installs: `args = ["--from", "git+https://github.com/Xxx91n/mcp-for-maya.git", "mcp-for-maya"]`. For local source builds, set `command = "python"`, `args = ["-m", "maya_mcp_server"]`, and point `PYTHONPATH` to `<repo>/src` in `env`.
 
-### 4. Use it
+### 4. Start using it
 
-Talk naturally:
+Chat naturally in your agent:
 
-> "Look at what's in my Maya scene, then create a display shelf at the entrance"
+> "Check out what's in my Maya scene, then put together a display shelf by the entrance"
 
-The agent calls `scene_snapshot()` → understands the scene → models → `scene_review()` audits the result.
+The AI calls `scene_snapshot()` to see the scene, builds the model, then checks the result with `scene_review()`.
 
 <img src="https://raw.githubusercontent.com/Xxx91n/mcp-for-maya/main/.github/assets/section-icev-workflow.svg" width="100%" alt="ICEV Workflow"/>
 
-Every scene modification follows the **ICEV** loop (also shipped as an agent process card, see `skills/icev-workflow`):
+Every scene edit follows **ICEV**: look at the scene, work out the change, make the change, then check the result — in that order, every time. The same four steps are also an agent skill card in `skills/icev-workflow`:
 
 ```
 ┌──────────┐     ┌──────────┐     ┌──────────┐     ┌──────────┐
 │ INSPECT  │ ──→ │ COMPUTE  │ ──→ │ EXECUTE  │ ──→ │ VERIFY   │
-│ snapshot │     │  plan    │     │  apply   │     │  audit   │
+│ look     │     │ work out │     │  apply   │     │  check   │
 └──────────┘     └──────────┘     └──────────┘     └──────────┘
 ```
 
-1. **INSPECT**: `scene_snapshot()` for full-scene spatial data
-2. **COMPUTE**: plan positions, sizes, clearances from that data
-3. **EXECUTE**: `execute_code()` applies Maya Python
-4. **VERIFY**: `scene_assert()` + `scene_review()` confirm the result; on GUI sessions the visual tools give pixel-level confirmation
+1. **INSPECT** (look): Call `scene_snapshot()` to capture the scene's spatial data
+2. **COMPUTE** (work out): Calculate positions, sizes, and spacing from the spatial data
+3. **EXECUTE** (apply): Run Maya Python code via `execute_code()`
+4. **VERIFY** (check): Check the outcome with `scene_assert()` + `scene_review()`; GUI sessions can also look at the result
 
-## Tools Reference
+<img src="https://raw.githubusercontent.com/Xxx91n/mcp-for-maya/main/.github/assets/section-capability-matrix.svg" width="100%" alt="Capability Matrix"/>
 
-### Spatial
+| Capability | Tools | Notes |
+|------------|-------|-------|
+| 🧊 **Spatial awareness** | `scene_snapshot` `scene_inspect` `scene_measure` | One call gets the objects, their types, world positions, and sizes. `scene_snapshot` gives the world-space bounding box, so moving or scaling an object changes the number; `scene_inspect` gives the node's own box without its ancestors' transforms. `scene_measure` works in world-space axis-aligned boxes: overlapping boxes can belong to shapes that do not touch, and rotated or concave shapes measure looser than they look. These tools report object positions, box corners, sizes, neighbor distances and zone centers/boxes in the scene's current linear unit (cm, m or mm). Centimetre output keeps its previous shape; non-centimetre JSON results and CoS views name the unit. The default CoS output picks a listing cap that fits the scene size (50 on a small scene up to 1000 on a huge one), so in practice it drops nothing until the scene passes 1000 objects; past that it adds a `... N more objects` line before the `STATS:` line. `format="json"` has no cap, but the result is much bigger |
+| 🎨 **Look quality** | `scene_aesthetics` | 5 dimensions: color balance (60-30-10), spatial composition (golden ratio / rule of thirds), proportion & scale (ergonomics), lighting quality (three-point setup, fill ratio, color temperature, decay), visual flow |
+| 🎬 **Cameras** | `camera_create` `camera_orbit` | 8 built-in shot types + orbit animation |
+| 🛡️ **Disaster recovery** | `scene_checkpoint` `scene_rollback` `scene_checkpoint_list` | Writes the scene to a `.ma` file on disk under `checkpoints/`; rollback opens that file and points the scene back at its original path |
+| 🧠 **Scene planning** | `scene_plan` | Scene health checks, zone balance, layout tips, conflict prevention, natural-language planning |
+| 📋 **Scene checks** | `scene_review` `scene_validate` `scene_assert` | 11 fixed checks (0-100 score) + your own constraint checks + scene assertions |
+| ⚡ **Code execution** | `execute_code` `write_module` | Run arbitrary Python in Maya / inject reusable modules |
+| 👁️ **Check by looking** | `scene_viewport_snapshot` `scene_render_preview` | Viewport screenshot of exactly what the artist sees, plus a one-frame playblast preview, so the AI can look at the result (GUI sessions only) |
+| 🔌 **Session management** | `list_sessions` `add_session` `maya_setup_guide` | Multi-session discovery/attachment + setup diagnostics and installation guidance |
+| 📤 **Scene export** | `scene_export` | Export whole scenes or selected objects to FBX/OBJ/USD; format auto-detected from file extension (no guesswork), auto-creates folders, explicit overwrite opt-in, restores selection afterward |
+| 🔎 **Scene-graph inspection** | `scene_describe` `scene_nodes` | Tells you what a node is (exact types, per-attribute metadata such as type, enum choices, and ranges, and how it is wired, with a response size cap — `limit` can go to 1000, and a cut-off result says so via `*_truncated`) and lists nodes page by page, including materials and tool nodes; `has_more`/`next_cursor` do the paging. Attribute values are not included by default: pass `include_values=True` to get the current value of each attribute |
+
+23 MCP tools in total.
+
+## Tools in detail
+
+### Spatial awareness
 
 ```python
-scene_snapshot(detail="compact", format="cos")  # full scene in one call
+# Full scene snapshot (one call returns spatial data for all objects)
+scene_snapshot(detail="compact", format="cos")
+
+# Inspect a specific object (including neighboring objects)
 scene_inspect(target="wall_entrance", include_neighbors=True)
+
+# Measurement (4 modes, on world-space bounding boxes)
 scene_measure(obj_a="wall_north", obj_b="counter_A", mode="clearance")
-scene_assert(expectations='{"wall": {"exists": true, "position": [0,0,500]}}')
+
+# Verify scene state
+scene_assert(
+    expectations='{"wall": {"exists": true, "position": [0,0,500]}}'
+)  # position in internal centimetres
 ```
 
-### Audit
+### Scene checks
 
 ```python
-scene_review()  # 11 deterministic checks, 0-100 score
-scene_validate(rules='[{"type": "min_clearance", "value": 180}]')
+# 11 fixed checks (returns 0-100 score)
+scene_review()
+
+# Spatial constraint validation
+scene_validate(rules='[{"type": "min_clearance", "value": 180}]')  # value in internal centimetres
 ```
 
 ### Cameras
 
 ```python
+# Create a camera (8 built-in shot types)
 camera_create(target="product_display", shot_type="medium", azimuth=30, elevation=15)
-# extreme_wide / wide / medium / close / extreme_close / bird_eye / low_angle / over_shoulder
+# Types: extreme_wide / wide / medium / close / extreme_close / bird_eye / low_angle / over_shoulder
+
+# Orbit animation camera
 camera_orbit(center=[0, 100, 0], radius=500, frames=120)
 ```
 
 ### Disaster recovery
 
 ```python
-scene_checkpoint(name="before_renovation")  # exportAll in-memory snapshot; no undo history
+# Save the scene to a .ma file on disk under checkpoints/ (no undo history)
+scene_checkpoint(name="before_renovation")
+
+# List all checkpoints
 scene_checkpoint_list()
+
+# Read a checkpoint back (it saves the current scene first, then points the scene name back at the original file; a scene that was never saved has no original file, so it stays in the checkpoint file; run scene_snapshot afterward to refresh scene state)
+# Scope: each file is self-contained; references are flattened without modifying reference sources; assumes one scene file per session
+# The result says scene_modified_before: whether the scene had unsaved changes
+# at the moment this call read the flag. That flag blocks nothing: the copy
+# taken before the switch is written exactly as before, and its path is in
+# safety_snapshot (only a save that fails, with discard_current_state set,
+# turns that into "skipped_by_user").
 scene_rollback(filename="cp_before_renovation.ma")
-# auto safety snapshot first, then rebinds the scene name to the original path
-# call scene_snapshot() after a rollback — snapshots carry no undo history
-# self-contained: references are flattened (no write-back); one scene file per session assumed
 ```
 
 ### Scene export
 
 ```python
-scene_export(path="D:/out/scene.fbx")  # whole scene; format inferred from .fbx
-scene_export(path="/tmp/kit", format="obj")  # missing extension is appended -> kit.obj
-scene_export(path="D:/out/kit.usd", objects=["GEO_box"])  # exportSelected; prior selection restored
-# format {fbx,obj,usd}: an extension/format conflict is an error, never a guess.
-# An existing file is rejected unless overwrite=True. prompt=False is forced
-# (no modal can hang the channel); the scene's modified flag is untouched.
-# Alembic is not supported — AbcExport is not a cmds.file surface.
+scene_export(path="D:/out/scene.fbx")  # Full scene export; format inferred from .fbx extension
+scene_export(path="/tmp/kit", format="obj")  # Missing extension gets appended -> kit.obj
+scene_export(
+    path="D:/out/kit.usd", objects=["GEO_box"]
+)  # Export selected; restores selection afterward
+# format in {fbx,obj,usd}: format and extension conflicts throw an error immediately, never guess.
+# Existing files are protected unless overwrite=True. prompt=False is forced
+# (avoids dialog popups that could freeze the connection); does not touch the scene dirty flag.
+# Alembic is not supported (AbcExport is outside the cmds.file interface).
 ```
 
-### Visual loop (GUI sessions only)
+### Check by looking (GUI sessions only)
 
 ```python
-scene_viewport_snapshot(
-    max_size=800, format="jpeg"
-)  # HUD/selection included — what the artist sees
-scene_render_preview(camera="CAM_hero", width=640, height=360)  # clean single-frame playblast
-# both return [image, JSON metadata]; headless sessions get a gui_session_required error
-# prefer format="png" for wireframe/line-art review; trust returned metadata for actual size
+# Viewport screenshot of exactly what the artist sees (includes HUD and selection highlights)
+scene_viewport_snapshot(max_size=800, format="jpeg")
+
+# Single-frame playblast preview (clean preview without HUD; supports camera selection, dimensions rounded up to multiples of 4)
+scene_render_preview(camera="CAM_hero", width=640, height=360)
+
+# Both tools return [image, JSON metadata]; headless sessions return a gui_session_required error
+# Use format="png" for wireframe or line-art review; always rely on returned metadata for actual dimensions
 ```
 
-## CoS Notation
+## CoS output format
 
-Default output uses **Chain-of-Symbol** notation to compress scene data. The format's paper reports ~65% token savings vs JSON on its demo scenes (arXiv:2305.10276, −65.8%) — this project implements the notation; that figure is the paper's measurement, not a benchmark of this project.
+Default output uses **CoS** (Chain-of-Symbol) notation: scene data written as very short lines of text, which saves the number of tokens sent to the AI. The original research paper reports roughly 65% token savings compared to JSON on demo scenes (arXiv:2305.10276, -65.8%).
 
 ```
-SCENE[164obj, 5zones] UNIT=cm UP=y
+SCENE[164obj, 5zones] UNIT=cm UP=y MODIFIED=n
 shell (23obj) @(-11.8,178.8,145.7)
   GRP_floor[mesh]@(0,0,0) 1121.5x20x1530.5
+  pasted__arch_wall[mesh]@(0,0,0) 100x300x10
+entrance (6obj) @(157.3,162.6,-111.6)
+  GRP_workshopFront[group]@(1162,-17,103) 227.4x200.9x193.3
 ```
 
-## Agent Skills
+The first line always ends with `MODIFIED=y|n`: `y` means the scene has changes that were never saved, `n` means it has none. This is Maya's own flag for the whole scene. Changes made through the MCP tools count too, so the marker says whether anything changed, not who changed it. `scene_snapshot(format="json")` reports the same fact as the top-level `scene_modified` field, and it is read fresh on every call instead of coming from the object-list cache.
 
-Two **Experimental** process cards ship in `skills/`:
+## Agent skills
+
+The repository includes two **Experimental** skill cards (under the `skills/` folder):
 
 | Skill | Purpose |
 |-------|---------|
-| `skills/icev-workflow` | ICEV discipline: every scene mutation goes through Inspect→Compute→Execute→Verify |
-| `skills/scene-review-playbook` | Audit playbook: what the 11 checks weigh and how to map findings to fixes |
-
-> Evaluated on Claude Code only; untested on Codex/Gemini CLI/Cursor. Cross-model evaluation is tracked in issue #3.
+| `skills/icev-workflow` | ICEV discipline: every scene edit must look first, work out the change, apply it, then check the result |
+| `skills/scene-review-playbook` | Check guide: scoring details for the 11 checks and how to turn findings into actions |
 
 <img src="https://raw.githubusercontent.com/Xxx91n/mcp-for-maya/main/.github/assets/section-audit-trust.svg" width="100%" alt="Audit & Trust"/>
 
-`scene_review()` provides 11 universal checks (score normalized to 0-100):
+`scene_review()` provides 11 fixed checks (scores 0-100, normalized by rule weight):
 
-| Check | Max pts | What it looks at |
-|-------|---------|------------------|
-| spatial | 10 | object/camera/light presence |
-| overlaps | 10 | bbox collisions (parent-child excluded) |
-| conflicts | 10 | penetration between unrelated objects |
-| zones | 5 | naming-rule zone coverage |
-| naming | 5 | production naming convention |
-| components | 10 | GRP_ grouping + nesting depth ≤ 4 |
-| orphans | 5 | empty groups / default names |
-| aesthetics | 15 | 5-dimension aesthetics (color/composition/scale/lighting/flow) |
-| lighting | 10 | three-point setup, fill ratio, decay |
-| organization | 10 | overall hierarchy health |
-| constraints | 5 | custom rule violations |
+| Check | Points | What it checks |
+|-------|--------|----------------|
+| spatial | 10 | Object, camera, and light counts |
+| overlaps | 10 | Bounding box collisions (excluding parent-child) |
+| conflicts | 10 | Object penetration checks |
+| zones | 5 | Zone naming coverage |
+| naming | 5 | Objects still carrying Maya default names |
+| components | 10 | GRP_ grouping and hierarchy nesting depth <= 4 |
+| orphans | 5 | Empty groups and default object names |
+| aesthetics | 15 | 5 aesthetic dimensions (color, composition, scale, lighting, flow) |
+| lighting | 10 | Three-point lighting, fill ratio, and decay |
+| organization | 10 | Overall hierarchy health |
+| constraints | 5 | Custom rule violations |
 
-## Trust & Privacy
+## Security & privacy
 
-- **Zero telemetry**: no phone-home — the project ships no telemetry or unsolicited outbound traffic; verify in source. This fork has removed the Poly Haven asset tools, so the server makes no outbound network requests at all.
-- **Local, single-user**: the command port binds localhost only; the connected MCP client is trusted.
-- **Safety net**: a unified pipeline (`pipeline.py` + `security.py`) validates arguments + token-bucket rate limits (~100/60s reads, ~20/60s writes, per session) + pattern scan (warn-only by default) + an independent JSONL audit log across all 23 tools. It catches accidents, not malicious clients — full model in [docs/threat-model.md](https://github.com/Xxx91n/mcp-for-maya/blob/main/docs/threat-model.md).
-- **Transactional safety**: `scene_checkpoint`/`scene_rollback` give in-memory snapshots and explicit rollback (no undo history; references flattened).
-- **Strict policy mode (optional)**: set `MAYA_MCP_DISABLE_EXECUTE=1`, `MAYA_MCP_DISABLE_WRITE_MODULE=1`, or `MAYA_MCP_DISABLE_ARBITRARY=1` (all three) to remove the escape-hatch tools from `tools/list` and deny the call with `[policy_disabled]`. Read-only tools are unaffected. These are **misuse guardrails, not a hostile-agent boundary** — an agent that still holds `execute_code` is already inside the trust boundary; what they buy is a smaller blast radius for a demo, a mistake, or a CI sandbox. Rationale: [docs/threat-model.md](https://github.com/Xxx91n/mcp-for-maya/blob/main/docs/threat-model.md). Per-code reference: [docs/guide/error-codes.md](https://github.com/Xxx91n/mcp-for-maya/blob/main/docs/guide/error-codes.md).
-- Vulnerability reporting: [SECURITY.md](https://github.com/Xxx91n/mcp-for-maya/blob/main/SECURITY.md).
-
-## Versioning
-
-This project follows [Semantic Versioning](https://semver.org/):
-
-- **0.x (through 0.3.x, Alpha)**: the tool surface could still change; minor bumps carried features, no compatibility freeze.
-- **Beta (0.4.0)**: feature-complete tier — external testing begins here (classifier `4 - Beta`).
-- **1.0.0**: public API freeze — tool surface and output schemas stable per semver; breaking changes require 2.0.0. Promoted together with the `5 - Production/Stable` classifier in one commit; gated by the [#7 real-machine checklist](https://github.com/Xxx91n/mcp-for-maya/issues/7) (Pass-set green + explicit waived items with owner/expiry — three-state gate, D-163).
-
-The **public API** is the MCP tool surface: tool names, their input/output shapes, the two-layer error contract (host `isError` failures vs `{error:{code,message,suggestion}}` domain results), and tool-annotation semantics ([docs/threat-model.md §5](https://github.com/Xxx91n/mcp-for-maya/blob/main/docs/threat-model.md)). Additive changes (new tools, new optional response fields) ship as minor releases; breaking changes ship as a major bump. 1.0.0 is a freeze commitment on this surface — not a quality certification: the remaining real-machine verification surface is tracked explicitly in #7 rather than implied away.
-
-Releases are milestone-driven — no fixed cadence promised. Roadmap lives in GitHub issues: #3 Skills program (v1.x), #4 security & permission model (v1.x), #5 scene export + introspection (scene_export shipped in 0.3.0: FBX/OBJ/USD; scene_describe/scene_nodes introspection shipped in the same 0.3.0), #7 real-machine checklist + v1.0 feedback (pinned).
+- **No telemetry**: nothing is tracked and nothing is phoned home. You can check this in the source. This fork has removed the Poly Haven asset tools and the `scene_plan` asset recommendations, so the server makes no outgoing network requests at all.
+- **Local single-user**: the command port binds to localhost only, and a connected MCP client is trusted not to mean harm.
+- **Guards against slips**: one pipeline (`pipeline.py` + `security.py`) checks parameters, rate-limits calls (~100 calls/60s for reads, ~20 calls/60s for writes per session), scans patterns, and writes one JSON line per call, covering all 23 tools. The scan has two levels: a few precise patterns are blocked outright and the call fails with `[blocked_pattern]` (`os.system`, bare `subprocess`, and a handful of others with no false-positive history), while the broader patterns only record a warning. A call can also be rejected for other reasons — a rate limit, one of the `MAYA_MCP_DISABLE_*` flags, or `safe_mode` — and those carry their own error codes, so the code in the error tells you which one fired. It catches honest mistakes, not a client that means harm. For the complete threat model, see [docs/threat-model.md](https://github.com/Xxx91n/mcp-for-maya/blob/main/docs/threat-model.md).
+- **Transactional safety**: `scene_checkpoint` and `scene_rollback` write the scene to a `.ma` file on disk and read it back on request (a checkpoint file keeps no undo history; file references are flattened).
+- **Strict policy mode (optional)**: Set `MAYA_MCP_DISABLE_EXECUTE=1`, `MAYA_MCP_DISABLE_WRITE_MODULE=1`, or `MAYA_MCP_DISABLE_ARBITRARY=1` (disables all three) to remove code execution tools from `tools/list` and reject calls with `[policy_disabled]`. Read-only tools remain active. These guard against accidental misuse; they are not a hard boundary against a malicious agent, since an agent holding `execute_code` is already trusted. They only limit how much damage one mistake can do during demos, testing, or in CI sandboxes. See [docs/threat-model.md](https://github.com/Xxx91n/mcp-for-maya/blob/main/docs/threat-model.md) and error codes in [docs/guide/error-codes.md](https://github.com/Xxx91n/mcp-for-maya/blob/main/docs/guide/error-codes.md).
+- **`safe_mode` code allowlist (optional)**: When `MAYA_MCP_SAFE_MODE=1` is set (off by default), code payload tools remain listed, but their `code` parameters must pass an allowlist checked on the parsed code, which denies everything else by default: imports are limited to standard packages (`maya`, `math`, `json`, `re`, `collections`, `itertools`, `functools`, `dataclasses`, `typing`), blocked builtin functions reject upon reference rather than just call (`eval`, `exec`, `open`, `__import__`, getattr, setattr, etc.), accessing `__builtins__` or dunder attributes is rejected, and unparseable input is rejected immediately. Blocked calls fail with `[safe_mode_rejected]`, reporting the violated rule ID and recording it in the call record. Successful calls return a `mode: "safe"` field, and the tool description adds a `Boundary:` notice. DISABLE flags take priority by removing tools first—safe_mode only restricts what stays. Like DISABLE flags, this guards against mistakes rather than deliberate attacks, and it is not a hard barrier. See [docs/threat-model.md](https://github.com/Xxx91n/mcp-for-maya/blob/main/docs/threat-model.md) and error codes in [docs/guide/error-codes.md](https://github.com/Xxx91n/mcp-for-maya/blob/main/docs/guide/error-codes.md).
+- Vulnerability reporting: See [SECURITY.md](https://github.com/Xxx91n/mcp-for-maya/blob/main/SECURITY.md).
 
 ## Requirements
 
 | Environment | Requirement |
 |-------------|-------------|
 | Host (runs the MCP server) | Python **>= 3.10** (`requires-python`); Windows / Linux / macOS |
-| Injected helper (runs inside Maya) | Maya **>= 2023** (bundled Python >= 3.9; relies on `ast.unparse` — older versions get an explicit refusal at injection) |
+| Injected helper (runs inside Maya) | Maya **>= 2023** (bundled Python >= 3.9, relies on `ast.unparse`; older versions will receive a clear error on injection) |
 | Verified against | Maya **2024** GUI |
-
-The two visual-loop tools need a **GUI session** (headless/mayapy returns a structured capability error). On the first capture the server probes the VP2 readback direction per-session (a disposable scene probe, net-zero side effects); `MAYA_MCP_VP2_BOTTOM_UP=0|1` forces it when a driver misreports.
 
 ## Development
 
 ```bash
-uv sync --frozen                  # locked dev env from uv.lock (alt: pip install -e . --group dev, pip>=25.1)
-python -m pytest tests/ -q       # tests
-ruff check src tests             # lint
-mypy src                         # typecheck
-python -m maya_mcp_server -vv    # run with DEBUG logs (-v=INFO, -vv=DEBUG)
+uv sync --frozen                  # Set up locked dev environment from uv.lock (or: pip install -e . --group dev, requires pip>=25.1)
+python -m pytest tests/ -q       # Run tests
+ruff check src tests             # Lint
+mypy src                         # Type check
+python -m maya_mcp_server -vv    # Run with DEBUG logging (-v=INFO, -vv=DEBUG)
 ```
 
-See [CONTRIBUTING.md](https://github.com/Xxx91n/mcp-for-maya/blob/main/CONTRIBUTING.md) for the PR flow and [CHANGELOG.md](https://github.com/Xxx91n/mcp-for-maya/blob/main/CHANGELOG.md) for the change log.
+For contribution workflow, see [CONTRIBUTING.md](https://github.com/Xxx91n/mcp-for-maya/blob/main/CONTRIBUTING.md); for changelog, see [CHANGELOG.md](https://github.com/Xxx91n/mcp-for-maya/blob/main/CHANGELOG.md).
 
 ## License & Commercial Use
 
@@ -341,10 +329,8 @@ This repository is based on [Xxx91n/mcp-for-maya](https://github.com/Xxx91n/mcp-
 
 - The software is provided "as is", without warranty of any kind (see LICENSE).
 - A properly licensed copy of Autodesk Maya is required; commercial use of Maya itself is governed by Autodesk's terms (educational/student licenses do not permit commercial use).
-- This fork has removed the Poly Haven asset download tools; the server makes no outbound network requests.
+- This fork has removed the Poly Haven asset download tools and asset recommendations; the server makes no outbound network requests.
 
 ## Credits
 
-Forked from [chadrik/maya-mcp-server](https://github.com/chadrik/maya-mcp-server) — upstream MIT copyright retained (see LICENSE); this project adds the scene-intelligence layer on top of its connection stack.
-
-How each upstream open issue maps to a disposition and release version in this fork: [docs/upstream-issue-status.md](https://github.com/Xxx91n/mcp-for-maya/blob/main/docs/upstream-issue-status.md).
+Forked from [chadrik/maya-mcp-server](https://github.com/chadrik/maya-mcp-server), retaining its [MIT](./LICENSE) license.

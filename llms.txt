@@ -1,9 +1,9 @@
 # Maya MCP Server
 
-> MCP server for Autodesk Maya: spatial awareness, scene audit, camera
-> planning, checkpoint/rollback, and scene export. Every scene change
-> follows INSPECT -> COMPUTE -> EXECUTE -> VERIFY. This file is
-> generated from the tool registry (v0.7.0); do not hand-edit it.
+> MCP server for Autodesk Maya: spatial awareness, scene checks, camera
+> planning, checkpoint and read-back, and scene export. Every scene change
+> follows ICEV: look, work out the change, apply it, then check. This file is
+> generated from the tool registry (v0.8.0); do not hand-edit it.
 
 ## Docs
 
@@ -32,18 +32,18 @@
 
 ## Analysis
 
-- [scene_aesthetics](#scene_aesthetics): read-only - Professional-grade aesthetic analysis with 5 design dimensions.
-- [scene_review](#scene_review): read-only - Comprehensive scene audit - reviews all aspects after operations.
+- [scene_aesthetics](#scene_aesthetics): read-only - Score the scene's look on 5 design dimensions.
+- [scene_review](#scene_review): read-only - Check a whole scene - all the aspects worth checking after operations.
 
 ## Transactions
 
-- [scene_checkpoint](#scene_checkpoint): mutation - Save a real scene snapshot (exportAll of in-memory state).
+- [scene_checkpoint](#scene_checkpoint): mutation - Save the current scene to a `.ma` file on disk under checkpoints/.
 - [scene_checkpoint_list](#scene_checkpoint_list): read-only - List all saved checkpoints for the current scene state.
-- [scene_rollback](#scene_rollback): mutation - Open a checkpoint and rebind the scene to its original path (S2).
+- [scene_rollback](#scene_rollback): mutation - Open a checkpoint file and point the scene at its original path (S2).
 
 ## Scene planning
 
-- [scene_plan](#scene_plan): mutation - Holistic scene planning with organization validation and layout optimization.
+- [scene_plan](#scene_plan): mutation - Plan a scene layout: organization checks plus layout suggestions.
 
 ## Cameras
 
@@ -54,14 +54,14 @@
 
 - [scene_export](#scene_export): mutation - Export the Maya scene (or named objects) to a local file.
 
-## Visual loop (GUI sessions only)
+## Check by looking (GUI sessions only)
 
 - [scene_render_preview](#scene_render_preview): read-only - Single-frame playblast preview from a camera (clean, no HUD).
 - [scene_viewport_snapshot](#scene_viewport_snapshot): read-only - Capture the active viewport as an image (WYSIWYG).
 
 ## Escapes (policy-disableable)
 
-- [execute_code](#execute_code): destructive - Execute arbitrary Python or MEL code in an active Maya session.
+- [execute_code](#execute_code): destructive - Execute arbitrary Python code in an active Maya session.
 - [maya_setup_guide](#maya_setup_guide): destructive - Maya connection setup guide and diagnostics.
 - [write_module](#write_module): destructive - Create a virtual in-memory Python module in an active Maya session.
 

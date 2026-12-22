@@ -1,8 +1,9 @@
 """Unified security pipeline: every tool call goes through validate,
-rate-limit, pattern scan, dispatch and audit.
+rate-limit, pattern scan, safe_mode code allowlist, dispatch and call record.
 
 One FastMCP middleware funnels every tool call through:
-    input validation -> rate limit -> pattern scan -> dispatch -> audit.
+    input validation -> rate limit -> pattern scan -> safe_mode code allowlist ->
+    dispatch -> disclosure -> call record.
 
 TOOL_ANNOTATIONS is the single source for each tool's four MCP hints;
 the same map drives the read/write rate-limit bucket classification.
@@ -10,6 +11,7 @@ the same map drives the read/write rate-limit bucket classification.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -23,19 +25,26 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 
 
 try:
-    from fastmcp.tools.base import Tool  # fastmcp 4.x
+    from fastmcp.tools.base import Tool, ToolResult  # fastmcp 4.x
 except ImportError:  # pragma: no cover - exercised by the other resolution arm
-    from fastmcp.tools import Tool  # fastmcp 2.x
+    from fastmcp.tools import Tool, ToolResult  # fastmcp 2.x
 
 from maya_mcp_server.security import (
+    SAFE_MODE_BOUNDARY_LINE,
+    SAFE_MODE_ENV_FLAG,
+    SAFE_MODE_RESULT_FIELD,
+    SAFE_MODE_RESULT_VALUE,
+    SAFE_MODE_TOOLS,
     AuditLogger,
     PatternBlockedError,
     PipelineError,
     PolicyDisabledError,
     RateLimiter,
     RateLimitExceededError,
+    SafeModeRejectedError,
     SecurityConfig,
     build_audit_event,
+    scan_safe_mode_code,
     scan_tool_params,
     validate_code_size,
     validate_session_key,
@@ -83,7 +92,7 @@ TOOL_ANNOTATIONS: dict[str, mt.ToolAnnotations] = {
     # scene-graph introspection: read-only DG queries
     "scene_describe": _READ,
     "scene_nodes": _READ,
-    # visual loop: net-zero side effect discipline makes readOnly honest
+    # check by looking: putting everything back makes readOnly honest
     "scene_viewport_snapshot": _READ,
     "scene_render_preview": _READ,
     # mutation-class tools: scene/filesystem effects, not destructive (7)
@@ -109,19 +118,19 @@ def tool_annotations(name: str) -> mt.ToolAnnotations:
 
 
 # ---------------------------------------------------------------------------
-# Strict policy mode — operator-side misuse guardrails.
+# Strict policy mode — operator-side guards against misuse.
 #
-# This is NOT a hostile-agent boundary: an agent that can still call
-# execute_code is inside the trust boundary already, and no env flag changes
-# that. What these flags buy is the opposite direction — an operator (or a
-# host that embeds this server) who wants a smaller blast radius for a
-# mistake, a demo, or a CI sandbox can remove the dangerous tools from the
-# surface entirely instead of trusting everyone to pass the right arguments.
+# This is NOT a boundary against a hostile agent: an agent that can still
+# call execute_code is already trusted, and no env flag changes that. What
+# these flags buy is the opposite direction — an operator (or a host that
+# embeds this server) who wants one mistake to break less in a demo or a CI
+# sandbox can remove the dangerous tools from the surface entirely instead of
+# trusting everyone to pass the right arguments.
 # docs/threat-model.md says so in the same words.
 #
 # Enforcement lives here and nowhere else: on_call_tool denies the call and
-# on_list_tools hides the tool, so there is one choke point rather than a
-# per-tool check that a future tool could forget.
+# on_list_tools hides the tool, so every call passes through one place rather
+# than a per-tool check that a future tool could forget.
 # ---------------------------------------------------------------------------
 
 POLICY_ENV_FLAGS: dict[str, frozenset[str]] = {
@@ -149,17 +158,28 @@ def policy_disabled_tools(env: dict[str, str] | None = None) -> frozenset[str]:
     return frozenset(disabled)
 
 
+def safe_mode_enabled(env: dict[str, str] | None = None) -> bool:
+    """Whether the opt-in safe_mode code allowlist is active.
+
+    Deliberately not a POLICY_ENV_FLAGS member: those flags remove a tool from
+    tools/list, while safe_mode narrows the payloads of tools that remain.
+    Read per call for the same reason as policy_disabled_tools.
+    """
+    source = os.environ if env is None else env
+    return source.get(SAFE_MODE_ENV_FLAG, "").strip().lower() in POLICY_TRUTHY
+
+
 # ---------------------------------------------------------------------------
 # Pipeline middleware
 # ---------------------------------------------------------------------------
 
 
 class SecurityPipeline(Middleware):
-    """The single choke point every MCP tool call passes through.
+    """The one place every MCP tool call passes through.
 
-    Rejections (validation/rate-limit/pattern block) raise PipelineError
-    -> MCP isError with a [code] prefix (host layer). Every call \u2014
-    success, error, or rejected \u2014 is recorded to the audit JSONL.
+    Rejections (validation/rate-limit/pattern block/safe_mode) raise
+    PipelineError -> MCP isError with a [code] prefix (host layer). Every call \u2014
+    success, error, or rejected \u2014 is recorded to the call-record JSONL.
     """
 
     def __init__(
@@ -189,15 +209,26 @@ class SecurityPipeline(Middleware):
         context: MiddlewareContext[mt.ListToolsRequest],
         call_next: CallNext[mt.ListToolsRequest, Sequence[Tool]],
     ) -> Sequence[Tool]:
-        """Hide policy-disabled tools from tools/list.
+        """Hide policy-disabled tools and disclose safe_mode on tools/list.
 
         A tool the agent cannot see is one it will not plan around; on_call_tool
         still denies it, because hiding is an affordance and not a boundary.
+        Under safe_mode the two gated tools stay listed; their descriptions
+        gain a `Boundary:` line (ADR-0028 convention) instead.
         """
         disabled = policy_disabled_tools()
-        if not disabled:
+        disclose = safe_mode_enabled()
+        if not disabled and not disclose:
             return await call_next(context)
-        return [tool for tool in await call_next(context) if tool.name not in disabled]
+        listed = await call_next(context)
+        out: list[Tool] = []
+        for tool in listed:
+            if tool.name in disabled:
+                continue
+            if disclose and tool.name in SAFE_MODE_TOOLS:
+                tool = _with_boundary_line(tool)
+            out.append(tool)
+        return out
 
     async def on_call_tool(
         self,
@@ -262,7 +293,29 @@ class SecurityPipeline(Middleware):
                         ),
                     )
 
-            # 4. dispatch — errors raised inside the tool count as "error",
+            # 4. safe_mode — opt-in code allowlist for the two code-bearing tools.
+            # DISABLE ran at stage 0 (a removed tool never reaches this stage);
+            # the always-on pattern scan stays the broad first layer, and this
+            # is the stricter second layer over what remains.
+            if safe_mode_enabled() and tool_name in SAFE_MODE_TOOLS:
+                violation = scan_safe_mode_code(args.get("code"))
+                if violation is not None:
+                    warnings.append(
+                        {
+                            "rule_id": violation.rule_id,
+                            "param": "code",
+                            "message": violation.message,
+                        }
+                    )
+                    raise SafeModeRejectedError(
+                        f"{tool_name}.code rejected by {violation.rule_id}: {violation.message}",
+                        suggestion=(
+                            "use a typed tool instead, or ask the operator to "
+                            "unset MAYA_MCP_SAFE_MODE"
+                        ),
+                    )
+
+            # 5. dispatch — errors raised inside the tool count as "error",
             # not "rejected" (rejected = the pipeline itself denied the call)
             try:
                 result = await call_next(context)
@@ -271,6 +324,12 @@ class SecurityPipeline(Middleware):
                 raise
             if _result_is_error(result):
                 outcome = "error"
+                return result
+            # 6. disclosure — a successful gated call under safe_mode carries
+            # mode: "safe" on its structured payload; error results (domain
+            # failures) and rejections (the raised PipelineError) never do.
+            if safe_mode_enabled() and tool_name in SAFE_MODE_TOOLS:
+                result = _with_safe_mode_field(result)
             return result
         except PipelineError:
             if outcome != "error":
@@ -294,8 +353,81 @@ class SecurityPipeline(Middleware):
                 )
 
 
+def _with_safe_mode_field(result: Any) -> Any:
+    """Add mode: "safe" to a successful gated tool result (T3 disclosure).
+
+    A dict structured payload gains the field as a sibling; a result without
+    one gets the field alone (its content blocks carry the payload verbatim).
+    Rejections never reach this helper — they leave the pipeline as raised
+    PipelineErrors — and an error result keeps its payload untouched.
+    """
+    if type(result) is not ToolResult or result.is_error:
+        # subclasses (e.g. InputRequiredToolResult) carry control flow, not
+        # tool-output data; an error result is not a success response
+        return result
+    structured = result.structured_content
+    if isinstance(structured, dict):
+        merged = {**structured, SAFE_MODE_RESULT_FIELD: SAFE_MODE_RESULT_VALUE}
+        # Regenerate only a content block that was the JSON mirror of the
+        # pre-merge payload; a plain-text confirmation (write_module's
+        # wrapped string) stays verbatim next to the merged structured field.
+        content = (
+            None
+            if _mirrors_payload(result.content, structured)
+            else (list(result.content) if result.content else None)
+        )
+    else:
+        # scalar/empty results carry no structured payload to merge into —
+        # the content blocks stay verbatim and only the mode field is added
+        merged = {SAFE_MODE_RESULT_FIELD: SAFE_MODE_RESULT_VALUE}
+        content = list(result.content) if result.content else None
+    return ToolResult(
+        content=content,
+        structured_content=merged,
+        meta=result.meta,
+        is_error=result.is_error,
+    )
+
+
+def _mirrors_payload(content: Sequence[Any], payload: dict[str, Any]) -> bool:
+    """Whether one text block is the JSON projection of the structured payload.
+
+    fastmcp sets text = json(structured) for unwrapped dict results, but keeps
+    a wrapped scalar's plain-text confirmation. Only the mirror form can be
+    regenerated after the merge without altering the tool's own wording.
+    """
+    if len(content) != 1:
+        return False
+    text = getattr(content[0], "text", None)
+    if not isinstance(text, str):
+        return False
+    try:
+        return bool(json.loads(text) == payload)
+    except (ValueError, TypeError):
+        return False
+
+
+def _with_boundary_line(tool: Tool) -> Tool:
+    """Return a copy of tool with the safe_mode `Boundary:` line appended.
+
+    tools/list re-serves the registry's Tool instances, so the line is added
+    to a clone — mutating the original would leak the disclosure into the
+    flag-off listing. Called once per listing, so an existing line is never
+    duplicated.
+    """
+    description = getattr(tool, "description", None)
+    if not isinstance(description, str) or SAFE_MODE_BOUNDARY_LINE in description:
+        return tool
+    try:
+        cloned = tool.model_copy()  # pydantic Tool (fastmcp)
+    except AttributeError:
+        cloned = copy.copy(tool)
+    cloned.description = f"{description.rstrip()}\n\n{SAFE_MODE_BOUNDARY_LINE}"
+    return cloned
+
+
 def _resolve_session_id(context: MiddlewareContext[Any], args: dict[str, Any]) -> str:
-    """Rate-limit/audit session key: session_key arg, else MCP session id."""
+    """Rate-limit/call-record session key: session_key arg, else MCP session id."""
     sk = args.get("session_key")
     if isinstance(sk, str) and sk:
         return sk
@@ -314,9 +446,9 @@ def _resolve_session_id(context: MiddlewareContext[Any], args: dict[str, Any]) -
 def _result_is_error(result: Any) -> bool:
     """Detect domain-level errors inside a successful tool result.
 
-    The two-layer contract returns domain failures as
-    {"error": {...}} payloads rather than exceptions; for audit purposes
-    they count as outcome="error".
+    Domain failures come back inside a successful tool result, not as an
+    exception: the two error paths put them in {"error": {...}} payloads, and
+    for the call record they count as outcome="error".
     """
     if getattr(result, "isError", False):
         return True

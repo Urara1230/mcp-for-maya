@@ -1,13 +1,15 @@
 """Security pipeline primitives for maya-mcp-server.
 
-All 22 MCP tools funnel through the SecurityPipeline middleware
+All 23 MCP tools funnel through the SecurityPipeline middleware
 (pipeline.py): input validation -> rate limit -> pattern scan ->
-dispatch -> audit. This module is a safety net for confused-deputy
-scenarios, NOT a security boundary (see SECURITY.md).
+safe_mode code allowlist (opt-in) -> dispatch -> call record. This module
+catches slips and agents that were talked into trouble; it is NOT a
+security boundary (see SECURITY.md).
 """
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import logging
@@ -37,7 +39,7 @@ RATE_LIMIT_WINDOW = 60.0  # seconds
 RATE_LIMIT_READ_MAX_CALLS = 100  # read-class tools per window per session
 RATE_LIMIT_WRITE_MAX_CALLS = 20  # mutation-class tools per window per session
 
-# Audit log configuration
+# Call record configuration
 AUDIT_APP_NAME = "mcp-for-maya"
 AUDIT_LOG_FILENAME = "audit.jsonl"
 AUDIT_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB per segment
@@ -47,7 +49,7 @@ AUDIT_VALUE_PREVIEW_CHARS = 60
 
 
 # ---------------------------------------------------------------------------
-# Error contract: host-side failures raise coded exceptions which
+# Two error paths: host-side failures raise coded exceptions which
 # surface through MCP isError with a [code] prefix embedded in the text.
 # ---------------------------------------------------------------------------
 
@@ -114,13 +116,24 @@ class GuiSessionRequiredError(PipelineError):
 class PolicyDisabledError(PipelineError):
     """Raised when an operator policy flag disables a tool.
 
-    Misuse guardrail, NOT a hostile-agent boundary: an agent that can run
-    execute_code bypasses every flag here. The threat model restates that
-    (docs/threat-model.md); this class only makes the operator's intent
-    mechanical and auditable.
+    Guards against misuse, NOT a boundary against a hostile agent: an agent
+    that can run execute_code bypasses every flag here. The threat model
+    restates that (docs/threat-model.md); this class only makes the
+    operator's intent mechanical and recorded in the call record.
     """
 
     code = "policy_disabled"
+
+
+class SafeModeRejectedError(PipelineError):
+    """Raised when an opt-in safe_mode code allowlist rejects a code payload.
+
+    Same framing as PolicyDisabledError: safe_mode narrows what
+    execute_code/write_module accept. It catches slips; it is not a
+    sandbox and not a boundary against a hostile client.
+    """
+
+    code = "safe_mode_rejected"
 
 
 class CaptureEmptyError(PipelineError):
@@ -339,7 +352,7 @@ class PatternRule:
     param_kinds: frozenset[str] | None = None
 
 
-# Broad warn-only rules: recorded to the audit log, never block.
+# Broad warn-only rules: recorded to the call record, never block.
 PATTERN_RULES: list[PatternRule] = [
     # --- precise block rules (zero-false-positive class) ---
     PatternRule(
@@ -445,8 +458,8 @@ def scan_tool_params(
         exclusions: Optional extra (rule_id, tool, param) suppression set.
 
     Returns:
-        (warnings, blocked): warnings are audit-only hits; blocked are
-        hits on block-action rules.
+        (warnings, blocked): warnings are warn-only hits, recorded to the
+        call record; blocked are hits on block-action rules.
     """
     excl = PATTERN_EXCLUSIONS | (exclusions or set())
     warnings: list[dict[str, str]] = []
@@ -483,8 +496,320 @@ def scan_for_dangerous_patterns(code: str) -> list[str]:
     return [w["message"] for w in warnings]
 
 
+# ---------------------------------------------------------------------------
+# safe_mode: opt-in code allowlist for the two code-bearing tools.
+#
+# Catches slips; NOT a sandbox and NOT a boundary against a hostile agent. It
+# narrows what a confused or hallucinating agent can send through
+# execute_code/write_module while those tools stay listed, exactly like the
+# strict-policy flags.
+# ---------------------------------------------------------------------------
+
+SAFE_MODE_ENV_FLAG = "MAYA_MCP_SAFE_MODE"
+
+# Only these tools carry executable Python in a parameter; no other tool is
+# affected by safe_mode.
+SAFE_MODE_TOOLS: frozenset[str] = frozenset({"execute_code", "write_module"})
+
+# T3 disclosure surfaces, both conditional on the flag: successful gated-tool
+# results carry `mode: "safe"` on their structured payload, and the tools/list
+# descriptions gain one `Boundary:` line (ADR-0028 convention). Neither appears
+# when the flag is off; rejections never carry the mode field.
+SAFE_MODE_RESULT_FIELD = "mode"
+SAFE_MODE_RESULT_VALUE = "safe"
+SAFE_MODE_BOUNDARY_LINE = "Boundary: safe_mode on — code allowlist enforced"
+
+# v1 import allowlist, matched on the dotted root. `maya.OpenMaya*` rides the
+# `maya` root; pymel is deliberately absent (rejected in v1).
+SAFE_IMPORT_ROOTS: frozenset[str] = frozenset(
+    {
+        "maya",
+        "math",
+        "json",
+        "re",
+        "collections",
+        "itertools",
+        "functools",
+        "dataclasses",
+        "typing",
+    }
+)
+
+# v1 statement/expression node allowlist. Deny-by-default means every node in
+# a parsed tree must be one of these types; anything else — `with`, `raise`,
+# `assert`, `del`, `global`/`nonlocal`, `yield`, `await`, `async`, `match` —
+# rejects under the "cannot decide => deny" posture. `def`/`class`/`lambda`
+# bodies are not exempted: they are walked under exactly these same rules.
+# `ast.TryStar` is resolved conditionally (3.11+): the node does not exist on
+# 3.10, so it cannot appear in a tree parsed there.
+SAFE_NODE_TYPES: frozenset[type[ast.AST]] = frozenset(
+    t
+    for t in (
+        # module + statements
+        ast.Module,
+        ast.Expr,
+        ast.Assign,
+        ast.AugAssign,
+        ast.AnnAssign,
+        ast.Import,
+        ast.ImportFrom,
+        ast.If,
+        ast.For,
+        ast.While,
+        ast.Try,
+        getattr(ast, "TryStar", None),
+        ast.Return,
+        ast.Pass,
+        ast.Break,
+        ast.Continue,
+        ast.FunctionDef,
+        ast.ClassDef,
+        # expressions
+        ast.Lambda,
+        ast.BoolOp,
+        ast.BinOp,
+        ast.UnaryOp,
+        ast.IfExp,
+        ast.Dict,
+        ast.Set,
+        ast.ListComp,
+        ast.SetComp,
+        ast.DictComp,
+        ast.GeneratorExp,
+        ast.Compare,
+        ast.Call,
+        ast.FormattedValue,
+        ast.JoinedStr,
+        ast.Constant,
+        ast.Attribute,
+        ast.Subscript,
+        ast.Starred,
+        ast.Name,
+        ast.List,
+        ast.Tuple,
+        ast.Slice,
+        ast.NamedExpr,
+        # operator/context/machinery nodes reached inside the above
+        ast.Load,
+        ast.Store,
+        ast.And,
+        ast.Or,
+        ast.Add,
+        ast.Sub,
+        ast.Mult,
+        ast.MatMult,
+        ast.Div,
+        ast.Mod,
+        ast.Pow,
+        ast.LShift,
+        ast.RShift,
+        ast.BitOr,
+        ast.BitXor,
+        ast.BitAnd,
+        ast.FloorDiv,
+        ast.Invert,
+        ast.Not,
+        ast.UAdd,
+        ast.USub,
+        ast.Eq,
+        ast.NotEq,
+        ast.Lt,
+        ast.LtE,
+        ast.Gt,
+        ast.GtE,
+        ast.Is,
+        ast.IsNot,
+        ast.In,
+        ast.NotIn,
+        ast.comprehension,
+        ast.ExceptHandler,
+        ast.arguments,
+        ast.arg,
+        ast.keyword,
+        ast.alias,
+    )
+    if t is not None
+)
+
+# Builtin names whose every reference rejects. References — not just call
+# sites — are gated so an alias like `f = getattr` cannot smuggle the same
+# escape past a call-shape check. `hasattr`/`getattr`-by-string is narrowed by
+# denying `getattr` itself rather than the attribute-name string.
+SAFE_DENIED_BUILTINS: frozenset[str] = frozenset(
+    {
+        "open",
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "globals",
+        "locals",
+        "vars",
+        "getattr",
+        "setattr",
+        "delattr",
+        "input",
+        "breakpoint",
+        "help",
+        "id",
+        "super",
+    }
+)
+
+# `__builtins__` is a Name reference too but carries its own rule_id: the
+# namespace-injection illusion (peer issue mcp-for-blender #207) is its own
+# documented escape family, distinct from the denied-builtin call names.
+SAFE_BUILTINS_NAME = "__builtins__"
+
+# Any __x__ attribute access rejects — the
+# `().__class__.__base__.__subclasses__()` family walks the class hierarchy to
+# reach `object.__subclasses__` and from there every loaded class.
+_DUNDER_ATTR_RE = re.compile(r"^__.*__$")
+
+SAFE_RULE_IMPORT = "safe-mode-import"
+SAFE_RULE_BUILTIN = "safe-mode-builtin"
+SAFE_RULE_BUILTINS = "safe-mode-builtins"
+SAFE_RULE_DUNDER = "safe-mode-dunder"
+SAFE_RULE_NODE = "safe-mode-node"
+SAFE_RULE_UNPARSEABLE = "safe-mode-unparseable"
+
+
+@dataclass(frozen=True)
+class SafeModeViolation:
+    """One safe_mode allowlist hit: the rule that fired plus its message."""
+
+    rule_id: str
+    message: str
+
+
+@dataclass(frozen=True)
+class SafeCodeRule:
+    """One safe_mode denial rule, mirroring PatternRule's declarative shape."""
+
+    rule_id: str
+    message: str
+
+
+SAFE_CODE_RULES: dict[str, SafeCodeRule] = {
+    SAFE_RULE_IMPORT: SafeCodeRule(
+        SAFE_RULE_IMPORT, "import target is outside the safe_mode allowlist"
+    ),
+    SAFE_RULE_BUILTIN: SafeCodeRule(SAFE_RULE_BUILTIN, "reference to a denied builtin name"),
+    SAFE_RULE_BUILTINS: SafeCodeRule(SAFE_RULE_BUILTINS, "__builtins__ namespace reference"),
+    SAFE_RULE_DUNDER: SafeCodeRule(SAFE_RULE_DUNDER, "dunder attribute access"),
+    SAFE_RULE_NODE: SafeCodeRule(
+        SAFE_RULE_NODE, "syntax construct is outside the safe_mode allowlist"
+    ),
+    SAFE_RULE_UNPARSEABLE: SafeCodeRule(
+        SAFE_RULE_UNPARSEABLE,
+        "payload cannot be parsed as Python (cannot decide => deny)",
+    ),
+}
+
+
+def _safe_mode_violation(rule_id: str, detail: str = "") -> SafeModeViolation:
+    message = SAFE_CODE_RULES[rule_id].message
+    if detail:
+        message = f"{message}: {detail}"
+    return SafeModeViolation(rule_id=rule_id, message=message)
+
+
+class _SafeModeVisitor(ast.NodeVisitor):
+    """Walk a parsed tree and record the first deny-by-default violation.
+
+    Every node is first gated on the SAFE_NODE_TYPES allowlist in visit();
+    visit_* methods then apply the content rules (imports, denied builtin
+    names, __builtins__, dunder attribute access). Nested def/class/lambda
+    bodies are not exempted — generic_visit reaches them under the same
+    rules. The first violation wins in document order.
+    """
+
+    def __init__(self) -> None:
+        self.violation: SafeModeViolation | None = None
+
+    def visit(self, node: ast.AST) -> None:
+        if self.violation is not None:
+            return
+        if type(node) not in SAFE_NODE_TYPES:
+            self.violation = _safe_mode_violation(SAFE_RULE_NODE, f"node '{type(node).__name__}'")
+            return
+        super().visit(node)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            self._check_import(alias.name, level=0)
+        self.generic_visit(node)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        self._check_import(node.module or "", level=node.level)
+        for alias in node.names:
+            # `from maya.cmds import __path__` reaches a dunder attribute
+            # without an Attribute node, so the dunder class is spelled here.
+            if self.violation is None and _DUNDER_ATTR_RE.match(alias.name):
+                self.violation = _safe_mode_violation(
+                    SAFE_RULE_DUNDER, f"from-import of '{alias.name}'"
+                )
+        self.generic_visit(node)
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if node.id in SAFE_DENIED_BUILTINS:
+            self.violation = _safe_mode_violation(SAFE_RULE_BUILTIN, f"'{node.id}'")
+            return
+        if node.id == SAFE_BUILTINS_NAME:
+            self.violation = _safe_mode_violation(SAFE_RULE_BUILTINS)
+            return
+        self.generic_visit(node)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if _DUNDER_ATTR_RE.match(node.attr):
+            self.violation = _safe_mode_violation(SAFE_RULE_DUNDER, f"'.{node.attr}'")
+            return
+        self.generic_visit(node)
+
+    def _check_import(self, module: str, *, level: int) -> None:
+        if self.violation is not None:
+            return
+        if level != 0:
+            self.violation = _safe_mode_violation(
+                SAFE_RULE_IMPORT, f"relative import from level {level}"
+            )
+            return
+        root = module.split(".", 1)[0]
+        if root not in SAFE_IMPORT_ROOTS:
+            self.violation = _safe_mode_violation(
+                SAFE_RULE_IMPORT,
+                f"import '{module}' (allowed roots: {', '.join(sorted(SAFE_IMPORT_ROOTS))})",
+            )
+
+
+def scan_safe_mode_code(code: object) -> SafeModeViolation | None:
+    """Return the first safe_mode violation in code, or None when allowed.
+
+    The allowlist is deny-by-default: every parsed node must be a SAFE_NODE_TYPES
+    member, imports must stay inside SAFE_IMPORT_ROOTS, denied builtin names /
+    __builtins__ references / dunder attribute access reject, and payloads the
+    parser cannot decide (non-string input, syntax errors, pathologically deep
+    trees) reject as unparseable.
+    """
+    if not isinstance(code, str):
+        return _safe_mode_violation(SAFE_RULE_UNPARSEABLE, "code must be a source string")
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, TypeError, RecursionError):
+        return _safe_mode_violation(SAFE_RULE_UNPARSEABLE)
+    visitor = _SafeModeVisitor()
+    try:
+        visitor.visit(tree)
+    except RecursionError:
+        # A parseable but pathologically deep tree can exhaust the recursive
+        # walk: the check cannot classify it, so it rejects rather than escaping
+        # as an unclassified host error.
+        return _safe_mode_violation(SAFE_RULE_UNPARSEABLE)
+    return visitor.violation
+
+
 def compute_code_hash(code: str) -> str:
-    """Compute SHA-256 hash of code for audit logging."""
+    """Compute SHA-256 hash of code for the call record."""
     return hashlib.sha256(code.encode("utf-8")).hexdigest()[:32]
 
 
@@ -497,7 +822,7 @@ _SENSITIVE_PARAM_RE = re.compile(r"token|secret|password|credential|api[_-]?key"
 
 
 def summarize_params(params: dict[str, Any]) -> str:
-    """Build a sanitized <=200-char input summary for the audit log.
+    """Build a sanitized <=200-char input summary for the call record.
 
     Records param names with short previews \u2014 never a bare hash of the
     whole input, never credential-shaped values. Large strings get a
@@ -528,33 +853,38 @@ def summarize_params(params: dict[str, Any]) -> str:
 
 def sanitize_error_message(message: str) -> str:
     """Sanitize error messages to avoid leaking internal paths."""
-    # Windows absolute paths (drive letter + separators + filename)
-    sanitized = re.sub(r"[A-Za-z]:[\\/][^\s\"']+", "<path>", message)
-    # Unix home paths
-    sanitized = re.sub(r"/home/[^/]+/", "/.../", sanitized)
-    sanitized = re.sub(r"/Users/[^/]+/", "/.../", sanitized)
+    # Windows absolute paths: a drive letter at a path boundary. The
+    # lookbehind is why "https://host/a" is not read as drive "s:".
+    sanitized = re.sub(r"(?<![A-Za-z])[A-Za-z]:[\\/][^\s\"']+", "<path>", message)
+    # UNC shares carry the same host layout and no drive letter
+    sanitized = re.sub(r"\\\\[^\s\"']+", "<path>", sanitized)
+    # Any absolute Unix path, one segment or more, wherever it appears —
+    # inside URL text, file: and smb: included. A run ends at whitespace or a
+    # quote, so punctuation straight after a path is swallowed with it. The
+    # lookbehind leaves "3/4"-style fractions and identifiers whole.
+    sanitized = re.sub(r"(?<![\w.])/(?:[^\s\"']+/)*[^\s\"']+", "<path>", sanitized)
     return sanitized
 
 
 # ---------------------------------------------------------------------------
-# Audit log: dedicated JSONL file, independent rotation, 0600,
+# Call record: dedicated JSONL file, independent rotation, 0600,
 # dual-written to the app logger, and never blocks tool execution.
 # ---------------------------------------------------------------------------
 
 
 def default_audit_log_path() -> Path:
-    """Audit log path under the platformdirs user log directory."""
+    """Call record path under the platformdirs user log directory."""
     import platformdirs
 
     return Path(platformdirs.user_log_dir(AUDIT_APP_NAME)) / AUDIT_LOG_FILENAME
 
 
 class AuditLogger:
-    """Append-only JSONL audit writer with size-based rotation.
+    """Append-only JSONL call-record writer with size-based rotation.
 
     Rotates audit.jsonl -> audit.jsonl.N (N up to backup_count). Write
-    failures are logged to the app logger and swallowed \u2014 auditing is an
-    observability surface, never a tool-execution blocker.
+    failures are logged to the app logger and swallowed \u2014 keeping the
+    record is for after-the-fact checking, never a tool-execution blocker.
     """
 
     def __init__(
@@ -570,7 +900,7 @@ class AuditLogger:
         self._warned = False
 
     def record(self, event: dict[str, Any]) -> None:
-        """Write one audit event; never raises.
+        """Write one call-record line; never raises.
 
         The event is always dual-written to the application logger, even
         when the JSONL write fails. A failed JSONL write warns once per
@@ -580,14 +910,14 @@ class AuditLogger:
         try:
             line = json.dumps(event, ensure_ascii=False, default=str)
         except Exception as e:
-            logger.warning(f"audit event serialization failed: {e}")
+            logger.warning(f"call record entry serialization failed: {e}")
             return
         try:
             self._append(line)
             self._warned = False
         except Exception as e:
             if not self._warned:
-                logger.warning(f"audit log write failed ({self.path}): {e}")
+                logger.warning(f"call record write failed ({self.path}): {e}")
                 self._warned = True
         # Dual-write to the application logger (independent of the JSONL file)
         logger.info("audit %s", line)
@@ -628,7 +958,7 @@ def build_audit_event(
     duration_ms: float,
     warnings: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Build one audit event dict (the JSONL schema)."""
+    """Build one call-record entry (the JSONL schema)."""
     return {
         "event_id": str(uuid.uuid4()),
         "timestamp": datetime.now(timezone.utc)
