@@ -59,6 +59,9 @@ CONNECT_RETRY_DELAYS = (0.5, 1.0, 2.0)
 # Post-connect liveness gate: a Qt server in headless Maya can accept TCP
 # while readyRead never fires; bound the probe so bootstrap fails fast.
 QT_PROBE_TIMEOUT = 5.0  # seconds
+# Order of the injected helper: bump it whenever maya_mcp_helper.py or
+# maya_bootstrap.py changes (tests/test_connection_stability.py enforces it).
+HELPER_REVISION = 1
 QT_CONNECT_ATTEMPTS = 3  # connect+ping retries before native fallback
 
 
@@ -272,6 +275,12 @@ class BaseMayaClient(ABC):
         # Set by bootstrap()'s native-fallback path: a commandPort we opened
         # for this client and must close again on disconnect (T-18a).
         self._dedicated_port: int | None = None
+        # Set when a request died mid-stream and the socket was thrown away:
+        # the next request opens a fresh one.
+        self._dropped = False
+        # True while the last request ended in a response timeout (Maya busy,
+        # not necessarily gone) - read by SessionManager's pruning.
+        self.timed_out = False
         # Output buffers for stdout/stderr capture
         self._stdout_buffer: str = ""
         self._stderr_buffer: str = ""
@@ -306,9 +315,34 @@ class BaseMayaClient(ABC):
                 f"Failed to connect to Maya at {self.host}:{self.port}: {e}"
             ) from e
 
+    def _drop_connection(self) -> None:
+        """Throw away a socket whose request/response pairing is unknown.
+
+        A late reply left in the stream would be read as the answer to the
+        next request, so the socket cannot be reused.
+        """
+        if self._writer:
+            self._writer.close()
+        self._writer = None
+        self._reader = None
+        self._dropped = True
+
+    async def _reconnect_if_dropped(self) -> None:
+        """Reopen a dropped socket. The failed request is never re-sent."""
+        if self._dropped:
+            await self.connect()
+            self._dropped = False
+
     async def disconnect(self) -> None:
         """Close connection to Maya."""
         dedicated = self._dedicated_port
+        if dedicated is not None and self._dropped:
+            # The dedicated commandPort still needs closing on the Maya side
+            try:
+                await self._reconnect_if_dropped()
+            except Exception:
+                pass
+        self._dropped = False
         if dedicated is not None and self._writer:
             # T-18a: close the dedicated commandPort bootstrap() opened for
             # this client - it previously stayed open forever (the FIXME).
@@ -569,7 +603,11 @@ class MayaClient(BaseMayaClient):
 
     # Check if bootstrap has been done
     CHECK_BOOTSTRAP = "'maya_mcp' in __import__('sys').modules"
-    CHECK_MODULE_SHA = "getattr(__import__('maya_mcp'), '_mcp_source_sha', None)"
+    # 'newer' when the installed helper outranks ours, else its content hash
+    CHECK_MODULE_SHA = (
+        "'newer' if getattr(__import__('maya_mcp'), '_mcp_revision', 0) > "
+        f"{HELPER_REVISION} else getattr(__import__('maya_mcp'), '_mcp_source_sha', None)"
+    )
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -595,7 +633,7 @@ class MayaClient(BaseMayaClient):
             MayaUnavailableError: If the connection is lost mid-request
             MayaExecutionError: If communication fails or raise_on_error is True and command errors
         """
-        if not self._writer or not self._reader:
+        if not self._dropped and (not self._writer or not self._reader):
             raise MayaConnectionError("Not connected to Maya")
 
         # Format the command template with params
@@ -605,6 +643,10 @@ class MayaClient(BaseMayaClient):
             command = method
 
         async with self._lock:
+            self.timed_out = False
+            await self._reconnect_if_dropped()
+            assert self._writer is not None and self._reader is not None
+            complete = False
             try:
                 # Send command - commandPort executes on newline, so the
                 # terminator is unconditional: without it the
@@ -629,6 +671,8 @@ class MayaClient(BaseMayaClient):
                     # Maya terminates responses with \n\x00
                     if response_bytes.endswith(b"\x00"):
                         break
+
+                complete = True
 
                 # Decode and strip terminator
                 response_str = response_bytes.decode("utf-8").rstrip("\x00").rstrip("\n")
@@ -656,6 +700,7 @@ class MayaClient(BaseMayaClient):
                     return CommandResponse(result=response_str, error=None)
 
             except asyncio.TimeoutError as e:
+                self.timed_out = True
                 raise MayaTimeoutError("Timeout waiting for Maya response") from e
             except (ConnectionError, asyncio.IncompleteReadError) as e:
                 raise MayaUnavailableError(
@@ -665,6 +710,10 @@ class MayaClient(BaseMayaClient):
                 raise
             except Exception as e:
                 raise MayaExecutionError(f"Error communicating with Maya: {e}") from e
+            finally:
+                # Also covers cancellation, which no except clause above sees
+                if not complete:
+                    self._drop_connection()
 
     async def _detect_port_type(self) -> PortType:
         """
@@ -726,7 +775,9 @@ class MayaClient(BaseMayaClient):
         # payload it rides on. A manual __build__ date-stamp can be forgotten
         # and would silently skip the rewrite - the sha cannot drift.
         helper_sha = hashlib.sha256(helper_code.encode()).hexdigest()[:16]
-        inject_code = f"{helper_code}\n_mcp_source_sha = {helper_sha!r}\n"
+        inject_code = (
+            f"{helper_code}\n_mcp_source_sha = {helper_sha!r}\n_mcp_revision = {HELPER_REVISION}\n"
+        )
 
         if not overwrite:
             # Check if already bootstrapped (e.g., from previous connection)
@@ -741,6 +792,15 @@ class MayaClient(BaseMayaClient):
                 sha_resp = await self._send_receive(self.CHECK_MODULE_SHA)
                 if _result_str(sha_resp) == helper_sha:
                     logger.info("Maya mcp module already current")
+                    return
+                # Never replace a newer helper with an older one: replacing it
+                # disconnects every other server, which then writes its own
+                # back, over and over.
+                if _result_str(sha_resp) == "newer":
+                    logger.warning(
+                        "Maya holds a newer helper than this server's; keeping it. "
+                        "Update this server."
+                    )
                     return
                 logger.info("Maya session already bootstrapped, updating module...")
                 # Re-execute bootstrap code to get latest create_module function
@@ -1107,7 +1167,7 @@ class MayaQtClient(BaseMayaClient):
         Returns:
             CommandResponse with result and error attributes
         """
-        if not self._writer or not self._reader:
+        if not self._dropped and (not self._writer or not self._reader):
             raise MayaUnavailableError("Not connected to Qt server")
 
         async with self._lock:
@@ -1123,6 +1183,10 @@ class MayaQtClient(BaseMayaClient):
                     f"request {len(payload)}B exceeds frame cap {MAX_FRAME_SIZE}B"
                 )
 
+            self.timed_out = False
+            await self._reconnect_if_dropped()
+            assert self._writer is not None and self._reader is not None
+            complete = False
             try:
                 self._writer.write(encode_frame(payload))
                 await self._writer.drain()
@@ -1148,6 +1212,8 @@ class MayaQtClient(BaseMayaClient):
                         f"Response ID mismatch: expected {request_id}, got {response.get('id')}"
                     )
 
+                complete = True
+
                 # Check for error - keep the wire code in the message
                 # ("code: message", same as the native write_module path)
                 if raise_on_error and response.get("error"):
@@ -1157,6 +1223,7 @@ class MayaQtClient(BaseMayaClient):
                 return CommandResponse(result=response.get("result"), error=response.get("error"))
 
             except asyncio.TimeoutError as e:
+                self.timed_out = True
                 raise MayaTimeoutError("Timeout waiting for Qt server response") from e
             except (MayaUnavailableError, MayaExecutionError):
                 raise
@@ -1166,6 +1233,9 @@ class MayaQtClient(BaseMayaClient):
                 raise MayaExecutionError(f"Invalid JSON response from Qt server: {e}") from e
             except Exception as e:
                 raise MayaExecutionError(f"Error communicating with Qt server: {e}") from e
+            finally:
+                if not complete:
+                    self._drop_connection()
 
     async def ping(self) -> bool:
         """

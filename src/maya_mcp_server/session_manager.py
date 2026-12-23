@@ -24,6 +24,9 @@ logger = logging.getLogger(__name__)
 
 # Config-port bootstrap timeout: bootstrap + Qt start can take a while
 _CONFIG_PORT_TIMEOUT = 60.0
+# A ping that times out means Maya is busy (loading, rendering, a modal dialog),
+# not gone: drop the session only after this many in a row
+_BUSY_PRUNE_LIMIT = 10
 
 
 def _parse_port_filter(raw: str | None) -> set[int] | None:
@@ -98,6 +101,8 @@ class SessionManager:
         self._failed_ports: dict[str, float] = {}
         # session keys with stream capture
         self._stream_capture_installed: set[str] = set()
+        # session key -> consecutive ping timeouts
+        self._busy_counts: dict[str, int] = {}
         self._scan_task: asyncio.Task[None] | None = None
         self._running = False
 
@@ -143,6 +148,7 @@ class SessionManager:
         self._failed_ports.clear()
         self._non_python_ports.clear()
         self._stream_capture_installed.clear()
+        self._busy_counts.clear()
         logger.info("Session manager stopped")
 
     async def _background_scan(self) -> None:
@@ -294,9 +300,15 @@ class SessionManager:
         """Remove sessions that are no longer responding."""
         dead_keys = []
 
-        for key, client in self._sessions.items():
+        for key, client in list(self._sessions.items()):
             try:
-                if not await client.ping():
+                if await client.ping():
+                    self._busy_counts.pop(key, None)
+                elif getattr(client, "timed_out", False) is True:
+                    self._busy_counts[key] = self._busy_counts.get(key, 0) + 1
+                    if self._busy_counts[key] >= _BUSY_PRUNE_LIMIT:
+                        dead_keys.append(key)
+                else:
                     dead_keys.append(key)
             except Exception as e:
                 logger.debug(f"Session {key} appears dead: {e}")
@@ -304,6 +316,7 @@ class SessionManager:
 
         for session_key in dead_keys:
             client = self._sessions.pop(session_key)
+            self._busy_counts.pop(session_key, None)
             logger.info(f"Pruned dead session: {session_key}")
 
             # Remove from config mapping
@@ -396,7 +409,8 @@ class SessionManager:
                 raise SessionLookupError(
                     f"Session {session_key} not found",
                     suggestion=(
-                        "call list_sessions() for connected sessions, or add_session() to connect"
+                        f"connected sessions now: {list(self._sessions) or 'none'}; "
+                        "Maya may have restarted - use one of these or add_session() to connect"
                     ),
                 )
             client = maybe_client
