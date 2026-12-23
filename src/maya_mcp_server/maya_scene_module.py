@@ -8,7 +8,7 @@ Performance targets: 100 objects < 50ms, 1000 objects < 200ms.
 """
 
 # annotations lazily evaluated: the assembled payload concatenates
-# introspect_module.py below this file's end, so the fragment's PEP-604
+# introspect_module.py below this file's end, so this file's PEP-604
 # annotations are strings at Maya-runtime (Py3.9) - never evaluated.
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import json
 import math
 import re
 from collections import defaultdict
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import maya.api.OpenMaya as om2  # noqa: N813
 import maya.cmds as cmds
@@ -25,9 +25,9 @@ import maya.cmds as cmds
 # --- Internal helpers ---
 
 
-def _err(code: str, message: str, suggestion: str | None = None) -> dict:
+def _err(code: str, message: str, suggestion: str | None = None) -> dict[str, Any]:
     """Maya-domain error result: {"error": {code, message, suggestion?}}."""
-    err: dict = {"code": code, "message": message}
+    err: dict[str, str] = {"code": code, "message": message}
     if suggestion:
         err["suggestion"] = suggestion
     return {"error": err}
@@ -38,19 +38,24 @@ def _round3(val: float) -> float:
     return round(float(val), 3)
 
 
-def _round3_list(vals: Any) -> list[float]:
-    """Round a list of floats."""
-    return [_round3(v) for v in vals]
-
-
 def _vec3_to_list(p: om2.MPoint | om2.MVector) -> list[float]:
     """Convert MPoint/MVector to [x,y,z]."""
     return [_round3(p[0]), _round3(p[1]), _round3(p[2])]
 
 
-def _matrix_to_pos(matrix: om2.MMatrix) -> list[float]:
-    """Extract translation from MMatrix."""
-    return [_round3(matrix[12]), _round3(matrix[13]), _round3(matrix[14])]
+def _matrix_to_pos(matrix: om2.MMatrix, scale: float) -> list[float]:
+    """Extract translation from MMatrix, converted and rounded."""
+    return [_round3(matrix[12 + i] * scale) for i in range(3)]
+
+
+def _cm_to_unit_factor() -> float:
+    """Factor from OpenMaya centimetres to the working unit (1.0 in cm)."""
+    return float(om2.MDistance(1.0).asUnits(om2.MDistance.uiUnit()))
+
+
+def _cm_to_unit_xyz(values: Any, scale: float) -> list[float]:
+    """Convert an xyz length from centimetres, then round each component."""
+    return [_round3(values[i] * scale) for i in range(3)]
 
 
 def _classify_node(dag: om2.MDagPath) -> str:
@@ -133,17 +138,6 @@ def _get_mesh_stats(dag: om2.MDagPath) -> dict[str, int]:
         return {"v": 0, "f": 0}
 
 
-def _get_bbox_size(bbox: om2.MBoundingBox) -> list[float]:
-    """Get [w, h, d] from MBoundingBox."""
-    mn = bbox.min
-    mx = bbox.max
-    return [
-        _round3(abs(mx[0] - mn[0])),
-        _round3(abs(mx[1] - mn[1])),
-        _round3(abs(mx[2] - mn[2])),
-    ]
-
-
 def _point_distance(a: om2.MPoint, b: om2.MPoint) -> float:
     """Euclidean distance between two MPoints."""
     dx = a[0] - b[0]
@@ -164,35 +158,133 @@ _SAMPLE_CONSTRAINT_WINDOW = 20
 _SAMPLE_DEPTH = 30
 
 
-def _world_bbox(dag: om2.MDagPath) -> om2.MBoundingBox:
-    """World-space AABB for a DAG node.
+def _expand_box(out: om2.MBoundingBox, bbox: om2.MBoundingBox, matrix: om2.MMatrix) -> None:
+    """Grow `out` with the 8 corners of `bbox` put through `matrix`.
 
-    Transforms all 8 corners of the object-space bounding box by the
-    inclusive (world) matrix. This is the ONLY correct way to get a world
-    AABB under rotation/scale — transforming just min and max produces
-    wrong bounds for any non-axis-aligned object.
-
-    Returns:
-        om2.MBoundingBox in world space.
+    All 8 corners, not just min/max: that is what keeps a transformed box
+    axis-aligned under rotation.
     """
-    fn = om2.MFnDagNode(dag)
-    bbox = fn.boundingBox
-    wm = dag.inclusiveMatrix()
-    out = om2.MBoundingBox()
     for i in range(8):
         corner = om2.MPoint(
             bbox.min[0] if i & 1 else bbox.max[0],
             bbox.min[1] if i & 2 else bbox.max[1],
             bbox.min[2] if i & 4 else bbox.max[2],
         )
-        out.expand(corner * wm)
+        out.expand(corner * matrix)
+
+
+def _box_is_default(bbox: om2.MBoundingBox) -> bool:
+    """True when the box is Maya's untouched default: all six values zero.
+
+    A shape with no geometry answers (0,0,0)..(0,0,0) in object space, and
+    Maya 2024's MBoundingBox has no isEmpty() (GUI probe, #273), so that
+    reading is the only signal available.
+    """
+    return bool(
+        bbox.min[0] == 0.0
+        and bbox.min[1] == 0.0
+        and bbox.min[2] == 0.0
+        and bbox.max[0] == 0.0
+        and bbox.max[1] == 0.0
+        and bbox.max[2] == 0.0
+    )
+
+
+def _shape_has_no_geometry(shape_path: om2.MDagPath, shape_box: om2.MBoundingBox) -> bool:
+    """True when a shape carries nothing worth measuring.
+
+    A default box is not proof by itself: one vertex sitting on the object
+    origin also reads all zeros. A mesh is therefore checked by vertex count
+    (0 means no geometry, 1 or more keeps its point), and any other shape
+    type with a default box counts as empty — that is the cached-box
+    behaviour the module had before the walk. MFnMesh refuses a mesh node
+    with no geometry data (Maya 2024 raises ValueError there), so
+    polyEvaluate is the fallback; if neither can answer, the error reaches
+    the caller rather than calling real geometry empty.
+    """
+    if not _box_is_default(shape_box):
+        return False
+    if om2.MFnDagNode(shape_path).typeName == "mesh":
+        try:
+            return int(om2.MFnMesh(shape_path).numVertices) == 0
+        except Exception:
+            name = om2.MFnDagNode(shape_path).fullPathName()
+            return int(cmds.polyEvaluate(name, vertex=True)) == 0
+    return True
+
+
+def _shape_dag_paths(dag: om2.MDagPath) -> list[om2.MDagPath]:
+    """Shape paths at or below `dag`, intermediate objects left out.
+
+    A shape path carries its whole transform chain (a shape has no transform
+    of its own), so its inclusive matrix is the one matrix its object-space
+    box needs. An instanced shape comes back once per path, which is right:
+    each instance sits somewhere else. Read failures are not swallowed here:
+    they reach the caller, because skipping a shape would silently shrink the
+    box.
+    """
+    shapes: list[om2.MDagPath] = []
+    stack = [dag]
+    while stack:
+        cur = stack.pop()
+        if cur.hasFn(om2.MFn.kTransform):
+            for i in range(cur.childCount()):
+                child = cur.child(i)
+                # MDagPath.child() hands back an MObject on Maya 2024, not a
+                # path. Extend the path we are on instead of asking for a
+                # fresh one, so an instanced child stays on this instance.
+                if not isinstance(child, om2.MDagPath):
+                    child_path = om2.MDagPath(cur)
+                    child_path.push(child)
+                    child = child_path
+                stack.append(child)
+            continue
+        if om2.MFnDagNode(cur).isIntermediateObject:
+            continue
+        shapes.append(cur)
+    return shapes
+
+
+def _world_bbox(dag: om2.MDagPath) -> om2.MBoundingBox:
+    """World-space AABB for a DAG node.
+
+    Each shape at or below the node contributes its own object-space
+    boundingBox, put through that shape path's inclusive matrix. The shape's
+    box has not been stretched by any rotation yet, so the only axis
+    alignment left is the last one: error does not compound down the
+    hierarchy (#273). The old path read the transform's cached box, which is
+    already an AABB in parent space — no matrix can un-rotate it, so a child
+    rotation under a rotated parent over-reported 10 as 18.66.
+
+    A node with no readable shape (a plain group, a joint, empty geometry)
+    keeps the cached-box read: there MFnDagNode.boundingBox is PARENT space,
+    so it pairs with the exclusive matrix, never the inclusive one. Geometry
+    that does not fill its own box can still come out too big once, but no
+    longer by layer.
+    """
+    shape_union = om2.MBoundingBox()
+    measured = False
+    for shape_path in _shape_dag_paths(dag):
+        shape_box = om2.MFnDagNode(shape_path).boundingBox
+        if _shape_has_no_geometry(shape_path, shape_box):
+            continue
+        _expand_box(shape_union, shape_box, shape_path.inclusiveMatrix())
+        measured = True
+    if measured:
+        return shape_union
+
+    fn = om2.MFnDagNode(dag)
+    bbox = fn.boundingBox
+    wm = dag.exclusiveMatrix() if dag.hasFn(om2.MFn.kTransform) else dag.inclusiveMatrix()
+    out = om2.MBoundingBox()
+    _expand_box(out, bbox, wm)
     return out
 
 
 # --- Public API ---
 
 
-def get_scene_graph(detail_level="compact") -> dict:
+def get_scene_graph(detail_level: str = "compact") -> dict[str, Any]:
     """Return complete scene spatial description in one call.
 
     Args:
@@ -201,7 +293,8 @@ def get_scene_graph(detail_level="compact") -> dict:
     Returns:
         JSON string with objects list, stats, unit, up_axis.
     """
-    result = {"objects": [], "stats": {}, "unit": "cm", "up_axis": "y"}
+    result: dict[str, Any] = {"objects": [], "stats": {}, "unit": "cm", "up_axis": "y"}
+    unit_scale = _cm_to_unit_factor()
 
     # Get scene unit
     try:
@@ -242,11 +335,12 @@ def get_scene_graph(detail_level="compact") -> dict:
             except Exception:
                 pass
 
-        # Get bounding box (direct C++ access, fast)
+        # World-space box: shape boxes walked and transformed once each (#273)
         try:
-            bbox = fn.boundingBox
-            bbox_min = _vec3_to_list(bbox.min)
-            bbox_max = _vec3_to_list(bbox.max)
+            bbox = _world_bbox(dag)
+            # OpenMaya lengths are centimetres; the payload's unit is not.
+            bbox_min = _cm_to_unit_xyz(bbox.min, unit_scale)
+            bbox_max = _cm_to_unit_xyz(bbox.max, unit_scale)
         except Exception:
             bbox_min = [0, 0, 0]
             bbox_max = [0, 0, 0]
@@ -254,7 +348,7 @@ def get_scene_graph(detail_level="compact") -> dict:
         # Get world position from inclusive matrix
         try:
             world_matrix = dag.inclusiveMatrix()
-            pos = _matrix_to_pos(world_matrix)
+            pos = _matrix_to_pos(world_matrix, unit_scale)
         except Exception:
             pos = [0, 0, 0]
 
@@ -301,8 +395,8 @@ def get_scene_graph(detail_level="compact") -> dict:
                 # First 100 vertex positions
                 verts = []
                 for i in range(min(mesh_fn.numVertices, 100)):
-                    pt = mesh_fn.getPoint(i, om2.MSpace.kWorld)
-                    verts.extend(_round3_list([pt[0], pt[1], pt[2]]))
+                    pt = mesh_fn.getPoint(i, cast(om2.MSpace, om2.MSpace.kWorld))
+                    verts.extend(_cm_to_unit_xyz(pt, unit_scale))
                 obj["verts"] = verts
             except Exception:
                 pass
@@ -310,7 +404,7 @@ def get_scene_graph(detail_level="compact") -> dict:
         result["objects"].append(obj)
 
     # Stats
-    type_counts = defaultdict(int)
+    type_counts: defaultdict[str, int] = defaultdict(int)
     for obj in result["objects"]:
         type_counts[obj["t"]] += 1
     result["stats"] = {
@@ -321,12 +415,16 @@ def get_scene_graph(detail_level="compact") -> dict:
     return result
 
 
-def get_zone_map(patterns=None) -> dict:
-    """Group objects by naming-pattern zones.
-
+def get_zone_map(
+    patterns: dict[str, str] | None = None, display_units: bool = False
+) -> dict[str, Any]:
+    """Group objects into zones by name keywords; 7 built-in zones.
     Args:
-        patterns: dict of zone_name -> regex_pattern. If None, uses defaults
-                  for pop-up store naming conventions.
+        patterns: dict of zone_name -> regex_pattern. If None, uses the
+                  built-in 7-zone set for a pop-up store.
+        display_units: report zone centers and boxes in the scene's working
+                  linear unit instead of Maya's internal centimetres. The
+                  default keeps the numbers other Maya-side callers rely on.
 
     Returns:
         JSON string with zones list.
@@ -344,13 +442,13 @@ def get_zone_map(patterns=None) -> dict:
 
     # Compile patterns
     compiled = {}
-    for zone_name, pat in patterns.items():
-        compiled[zone_name] = re.compile(pat, re.IGNORECASE)
+    for zone_name, pattern_text in patterns.items():
+        compiled[zone_name] = re.compile(pattern_text, re.IGNORECASE)
 
     # Get all transforms
     transforms = cmds.ls(type="transform", long=True) or []
 
-    zones = {}
+    zones: dict[str, ZoneRecord] = {}
     for zone_name in compiled:
         zones[zone_name] = {
             "name": zone_name,
@@ -373,7 +471,7 @@ def get_zone_map(patterns=None) -> dict:
 
         if matched_zone:
             zones[matched_zone]["objects"].append(short_name)
-            # Update zone bbox (world space — 8-corner transform)
+            # Update zone bbox (world space, each shape's box transformed once)
             try:
                 sel_list = om2.MSelectionList()
                 sel_list.add(tname)
@@ -393,17 +491,22 @@ def get_zone_map(patterns=None) -> dict:
 
     # Finalize zones
     result_zones = []
+    unit_scale = _cm_to_unit_factor() if display_units else 1.0
+    # A centimetre scene keeps its old payload, so only a converted zone
+    # carries a unit label; there the numbers would otherwise be ambiguous.
+    unit_name = cmds.currentUnit(query=True, linear=True) if unit_scale != 1.0 else None
     for zone_name, zone in zones.items():
         if not zone["objects"]:
             continue
         zone["object_count"] = len(zone["objects"])
         # Compute center
         if zone["bbox_min"][0] != float("inf"):
-            zone["center"] = [
-                _round3((zone["bbox_min"][i] + zone["bbox_max"][i]) / 2) for i in range(3)
-            ]
-            zone["bbox_min"] = _round3_list(zone["bbox_min"])
-            zone["bbox_max"] = _round3_list(zone["bbox_max"])
+            center = [(zone["bbox_min"][i] + zone["bbox_max"][i]) / 2 for i in range(3)]
+            zone["center"] = _cm_to_unit_xyz(center, unit_scale)
+            zone["bbox_min"] = _cm_to_unit_xyz(zone["bbox_min"], unit_scale)
+            zone["bbox_max"] = _cm_to_unit_xyz(zone["bbox_max"], unit_scale)
+            if unit_name is not None:
+                zone["unit"] = unit_name
         else:
             zone["center"] = [0, 0, 0]
             zone["bbox_min"] = [0, 0, 0]
@@ -417,19 +520,24 @@ def get_zone_map(patterns=None) -> dict:
     }
 
 
-def get_spatial_index(max_neighbors=8, max_distance=None) -> dict:
+def get_spatial_index(max_neighbors: int = 8, max_distance: float | None = None) -> dict[str, Any]:
     """Build spatial index with neighbor relationships.
 
     Args:
         max_neighbors: Maximum neighbors per object (default 8).
-        max_distance: Max distance for neighbor inclusion. If None, auto-calculated.
+        max_distance: Max neighbor distance in the scene's working linear
+            unit. If None, auto-calculated from the internal centimetres.
 
     Returns:
-        JSON string with adjacency list: [[obj_a_idx, obj_b_idx, distance], ...]
+        Adjacency list [[obj_a_idx, obj_b_idx, distance], ...]; distances and
+        threshold are in the scene's working linear unit (#271).
     """
     transforms = cmds.ls(type="transform", long=True) or []
     if not transforms:
         return {"pairs": [], "objects": [], "threshold": 0}
+    unit_scale = _cm_to_unit_factor()
+    if max_distance is not None:
+        max_distance = max_distance / unit_scale
 
     # Collect positions and names
     positions = []
@@ -487,7 +595,7 @@ def get_spatial_index(max_neighbors=8, max_distance=None) -> dict:
                     dists.append((dist, j))
             dists.sort()
             for dist, j in dists[:max_neighbors]:
-                pairs.append([i, j, _round3(dist)])
+                pairs.append([i, j, _round3(dist * unit_scale)])
     else:
         # Spatial hashing for large scenes
         cell_size = max_distance
@@ -516,23 +624,33 @@ def get_spatial_index(max_neighbors=8, max_distance=None) -> dict:
                                 dists.append((d, j))
             dists.sort()
             for dist, j in dists[:max_neighbors]:
-                pairs.append([i, j, _round3(dist)])
+                pairs.append([i, j, _round3(dist * unit_scale)])
 
-    return {"pairs": pairs, "objects": names, "threshold": _round3(max_distance), "count": n}
+    return {
+        "pairs": pairs,
+        "objects": names,
+        "threshold": _round3(max_distance * unit_scale),
+        "count": n,
+    }
 
 
-def measure(obj_a, obj_b, mode="center") -> dict:
+def measure(
+    obj_a: str, obj_b: str, mode: str = "center", native_cm: bool = False
+) -> dict[str, Any]:
     """Measure spatial relationship between two objects.
 
     Args:
         obj_a: Name of first object.
         obj_b: Name of second object.
         mode: "center" | "surface" | "clearance" | "bbox"
+        native_cm: internal callers only — return Maya's internal centimetres
+            instead of the working unit, so a threshold comparison keeps the
+            centimetre precision the displayed value has already rounded away.
 
     Returns:
         JSON string with measurement result.
     """
-    result = {
+    result: dict[str, Any] = {
         "obj_a": obj_a,
         "obj_b": obj_b,
         "mode": mode,
@@ -540,6 +658,7 @@ def measure(obj_a, obj_b, mode="center") -> dict:
         "bbox_overlap": False,
         "unit": "cm",
     }
+    unit_scale = 1.0 if native_cm else _cm_to_unit_factor()
 
     try:
         # Get unit
@@ -564,7 +683,7 @@ def measure(obj_a, obj_b, mode="center") -> dict:
         }
         return result
 
-    # World-space AABBs via all 8 local-bbox corners (rotation-safe)
+    # World-space AABBs: each shape's own box, 8 corners transformed (#273)
     wb_a = _world_bbox(dag_a)
     wb_b = _world_bbox(dag_b)
     world_min_a, world_max_a = wb_a.min, wb_a.max
@@ -583,10 +702,10 @@ def measure(obj_a, obj_b, mode="center") -> dict:
     )
 
     if mode == "center":
-        result["distance"] = _round3(_point_distance(center_a, center_b))
+        result["distance"] = _round3(_point_distance(center_a, center_b) * unit_scale)
         result["details"] = {
-            "center_a": _vec3_to_list(center_a),
-            "center_b": _vec3_to_list(center_b),
+            "center_a": _cm_to_unit_xyz(center_a, unit_scale),
+            "center_b": _cm_to_unit_xyz(center_b, unit_scale),
         }
 
     elif mode == "bbox":
@@ -602,7 +721,7 @@ def measure(obj_a, obj_b, mode="center") -> dict:
         gaps = []
         for i in range(3):
             gap = max(0, max(world_min_a[i], world_min_b[i]) - min(world_max_a[i], world_max_b[i]))
-            gaps.append(_round3(gap))
+            gaps.append(_round3(gap * unit_scale))
         result["details"] = {"gaps_xyz": gaps, "overlapping": overlap}
 
         if overlap:
@@ -610,7 +729,7 @@ def measure(obj_a, obj_b, mode="center") -> dict:
             overlap_dims = []
             for i in range(3):
                 dim = min(world_max_a[i], world_max_b[i]) - max(world_min_a[i], world_min_b[i])
-                overlap_dims.append(max(0, _round3(dim)))
+                overlap_dims.append(max(0, _round3(dim * unit_scale)))
             result["details"]["overlap_dims"] = overlap_dims
             result["distance"] = 0.0
         else:
@@ -628,10 +747,10 @@ def measure(obj_a, obj_b, mode="center") -> dict:
             max(world_min_b[1], min(center_a[1], world_max_b[1])),
             max(world_min_b[2], min(center_a[2], world_max_b[2])),
         )
-        result["distance"] = _round3(_point_distance(closest_a, closest_b))
+        result["distance"] = _round3(_point_distance(closest_a, closest_b) * unit_scale)
         result["details"] = {
-            "surface_a": _vec3_to_list(closest_a),
-            "surface_b": _vec3_to_list(closest_b),
+            "surface_a": _cm_to_unit_xyz(closest_a, unit_scale),
+            "surface_b": _cm_to_unit_xyz(closest_b, unit_scale),
         }
 
     elif mode == "clearance":
@@ -645,20 +764,20 @@ def measure(obj_a, obj_b, mode="center") -> dict:
             dist = math.sqrt(sum(max(0.0, g) ** 2 for g in gaps))
         else:
             dist = max(gaps)  # all negative: least-penetrating axis
-        result["distance"] = _round3(dist)
+        result["distance"] = _round3(dist * unit_scale)
         result["bbox_overlap"] = all(g < 0 for g in gaps)
-        result["details"] = {"clearances_xyz": [_round3(g) for g in gaps]}
+        result["details"] = {"clearances_xyz": _cm_to_unit_xyz(gaps, unit_scale)}
 
     return result
 
 
-def get_material_map() -> dict:
+def get_material_map() -> dict[str, Any]:
     """Get material-to-object mapping with color information.
 
     Returns:
         JSON string with materials list, each having name, color, objects.
     """
-    materials = {}
+    materials: dict[str, MaterialPayload] = {}
 
     # Get all shading engines
     shading_engines = cmds.ls(type="shadingEngine") or []
@@ -701,7 +820,7 @@ def get_material_map() -> dict:
     return {"materials": list(materials.values()), "total": len(materials)}
 
 
-def get_unit_info() -> dict:
+def get_unit_info() -> dict[str, Any]:
     """Get scene unit and axis information.
 
     Returns:
@@ -727,18 +846,25 @@ def get_unit_info() -> dict:
     return info
 
 
-def assert_scene_state(expectations_json) -> dict:
+def assert_scene_state(expectations_json: str) -> dict[str, Any]:
     """Verify scene state matches expectations.
+
+    The bbox values compared here are world-axis boxes built from each
+    shape's own box, transformed once. A rotated parent therefore no longer
+    widens them layer by layer, but geometry that does not fill its own box
+    (an L-shape, a character mesh) can still read up to one axis-alignment
+    too wide.
 
     Args:
         expectations_json: JSON string defining expected state.
             Format: {"obj_name": {"position": [x,y,z], "bbox_max": [x,y,z], ...}, ...}
+            bbox values are world space, in Maya internal centimetres like position.
 
     Returns:
         JSON string with pass/fail result and mismatches.
     """
     expectations = json.loads(expectations_json)
-    mismatches = []
+    mismatches: list[dict[str, Any]] = []
     checked = 0
     passed = 0
 
@@ -747,7 +873,6 @@ def assert_scene_state(expectations_json) -> dict:
             sel_list = om2.MSelectionList()
             sel_list.add(obj_name)
             dag = sel_list.getDagPath(0)
-            fn = om2.MFnDagNode(dag)
         except Exception:
             checked += 1
             if expected.get("exists") is False:
@@ -769,7 +894,7 @@ def assert_scene_state(expectations_json) -> dict:
             checked += 1
             try:
                 world_matrix = dag.inclusiveMatrix()
-                actual_pos = _matrix_to_pos(world_matrix)
+                actual_pos = _matrix_to_pos(world_matrix, 1.0)
                 exp_pos = expected["position"]
                 # Allow 1 unit tolerance
                 if any(abs(a - e) > 1.0 for a, e in zip(actual_pos, exp_pos)):
@@ -796,7 +921,7 @@ def assert_scene_state(expectations_json) -> dict:
         if "bbox_max" in expected:
             checked += 1
             try:
-                bbox = fn.boundingBox
+                bbox = _world_bbox(dag)
                 actual_max = _vec3_to_list(bbox.max)
                 exp_max = expected["bbox_max"]
                 if any(abs(a - e) > 1.0 for a, e in zip(actual_max, exp_max)):
@@ -823,7 +948,7 @@ def assert_scene_state(expectations_json) -> dict:
         if "bbox_min" in expected:
             checked += 1
             try:
-                bbox = fn.boundingBox
+                bbox = _world_bbox(dag)
                 actual_min = _vec3_to_list(bbox.min)
                 exp_min = expected["bbox_min"]
                 if any(abs(a - e) > 1.0 for a, e in zip(actual_min, exp_min)):
@@ -890,20 +1015,21 @@ def assert_scene_state(expectations_json) -> dict:
 # ============================================================
 
 
-def check_constraints(rules):
+def check_constraints(rules: list[dict[str, Any]]) -> dict[str, Any]:
     """Check scene against spatial constraints.
 
     Args:
         rules: List of constraint dicts, each with:
             - type: "min_clearance" | "max_objects" | "no_overlap" | "min_height" | "max_height"
             - zone: optional zone name to limit check
-            - value: threshold value
+            - value: threshold value; length thresholds are in Maya internal
+              centimetres, the unit the other constraint checks use
             - objects: optional list of object names to check
 
     Returns:
         dict with violations list and summary.
     """
-    violations = []
+    violations: list[dict[str, Any]] = []
     checked = 0
     pairs_checked = 0
     pairs_total = 0
@@ -915,7 +1041,9 @@ def check_constraints(rules):
         obj_list = rule.get("objects")
 
         if rtype == "min_clearance":
-            # Check minimum clearance between objects
+            # Check minimum clearance between objects. native_cm keeps the
+            # comparison in internal centimetres, the unit the rule value uses,
+            # without the rounding the displayed working-unit value has.
             transforms = cmds.ls(type="transform", long=True) or []
             if zone:
                 zone_data = get_zone_map()
@@ -932,7 +1060,10 @@ def check_constraints(rules):
                     pairs_checked += 1
                     try:
                         m = measure(
-                            transforms[i].split("|")[-1], transforms[j].split("|")[-1], "clearance"
+                            transforms[i].split("|")[-1],
+                            transforms[j].split("|")[-1],
+                            "clearance",
+                            native_cm=True,
                         )
                         checked += 1
                         # Negative clearance = penetration — that IS a violation.
@@ -1037,17 +1168,17 @@ def check_constraints(rules):
 
 
 # ============================================================
-# P0: Scene Checkpoint / Rollback: true exportAll snapshot, not references
+# P0: Scene checkpoint / read-back: a real file on disk, not references
 # ============================================================
-# checkpoint = cmds.file(exportAll) snapshot of MEMORY state -> checkpoints/
-# rollback   = open snapshot + rename back to the original scene path (S2);
-#            untitled / ad-hoc snapshots stay on the checkpoint path (S1)
-# invariant: before any overwrite-path op, current memory state is
-#            snapshotted (auto_before_rollback); failure aborts unless
+# checkpoint = cmds.file(exportAll) writes the scene into checkpoints/ as .ma
+# rollback   = open that file + rename back to the original scene path (S2);
+#            no file path at read-back time -> stays on the checkpoint path (S1)
+# invariant: before any overwrite-path op, the current scene is saved first
+#            (auto_before_rollback); failure aborts unless
 #            discard_current_state=True escapes it
-# bounds:    no undo history in a snapshot (rebuild via scene_snapshot);
-#            references are flattened (self-contained, no write-back);
-#            assumes one scene file per session
+# bounds:    a checkpoint file carries no undo history (rebuild via
+#            scene_snapshot); references are flattened (self-contained, no
+#            write-back); assumes one scene file per session
 
 _CHECKPOINT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _CHECKPOINT_FILE_RE = re.compile(r"^(cp|prev)_[A-Za-z0-9_-]+\.ma$")
@@ -1082,9 +1213,9 @@ def _checkpoint_dir(
 ) -> tuple[str, dict[str, Any] | None]:
     """Resolve the checkpoints dir for the current scene state.
 
-    Saved scenes: <scene_dir>/checkpoints. Untitled scenes: ad-hoc
-    snapshots go under <maya workspace>/checkpoints so they still land
-    somewhere recoverable.
+    A saved scene: <scene_dir>/checkpoints. A scene never saved to disk has
+    no original path, so its temporary checkpoint goes under <maya workspace>/
+    checkpoints, where it can still be found and opened.
 
     Returns (dir, None) or ("", error_dict).
     """
@@ -1100,7 +1231,7 @@ def _checkpoint_dir(
         out = _err(
             "workspace_unavailable",
             "Scene is untitled and no Maya workspace resolves \u2014 "
-            "cannot place an ad-hoc snapshot.",
+            "cannot place a temporary checkpoint.",
             "Save the scene first, then retry.",
         )
         out["original_file_status"] = "no_original_file"
@@ -1137,7 +1268,7 @@ def _ensure_checkpoint_dir(cp_dir: str) -> dict[str, Any] | None:
 
 
 def _write_snapshot(cp_path: str) -> dict[str, Any] | None:
-    """exportAll the in-memory scene state to cp_path.
+    """Write the current scene to cp_path as a `.ma` file on disk.
 
     Returns error dict or None. prompt=False so a GUI modal can never
     hang the MCP round-trip; force=True because name-collision handling
@@ -1148,11 +1279,11 @@ def _write_snapshot(cp_path: str) -> dict[str, Any] | None:
     try:
         cmds.file(cp_path, exportAll=True, type="mayaAscii", force=True, prompt=False)
     except Exception as e:
-        return _err("snapshot_write_failed", f"exportAll snapshot failed: {e}")
+        return _err("snapshot_write_failed", f"Writing the scene file failed: {e}")
     if not os.path.exists(cp_path):
         return _err(
             "snapshot_missing",
-            f"exportAll returned but snapshot file is missing: {cp_path}",
+            f"Maya returned but the scene file is missing: {cp_path}",
         )
     return None
 
@@ -1164,10 +1295,10 @@ def _suggest_name(name: Any) -> str:
 
 
 def _auto_snapshot(cp_dir: str) -> dict[str, Any]:
-    """Internal auto_before_rollback snapshot.
+    """Save the current scene before a checkpoint is read back.
 
     Returns {"path": ..., "filename": ...} or an error dict. Timestamped
-    name + collision suffix so repeated rollbacks never collide.
+    name + collision suffix so repeated read-backs never collide.
     """
     import datetime
     import os
@@ -1195,7 +1326,7 @@ def _rb_error(
     suggestion: str | None = None,
     **extra: Any,
 ) -> dict[str, Any]:
-    """Structured rollback/checkpoint error carrying scene identity."""
+    """Structured checkpoint / read-back error carrying scene identity."""
     err: dict[str, Any] = {"code": code, "message": msg}
     if suggestion:
         err["suggestion"] = suggestion
@@ -1211,15 +1342,15 @@ def _rb_error(
 
 
 def save_checkpoint(name: str | None = None, overwrite: bool = False) -> dict[str, Any]:
-    """Save a real scene snapshot (exportAll of memory state).
+    """Save the current scene to a `.ma` file on disk.
 
     Args:
         name: Checkpoint name, strict whitelist ^[A-Za-z0-9_-]+$. None
-            defaults to "checkpoint" on saved scenes; on untitled scenes
-            an explicit name is required and produces an ad-hoc snapshot
-            under the Maya workspace (original_file_status=
-            "no_original_file", scene_rebound_to=None \u2014 rollback to it
-            stays on the checkpoint path, S1).
+            defaults to "checkpoint" on saved scenes; a scene never saved
+            to disk needs an explicit name, and the file goes under the
+            Maya workspace instead of next to the scene
+            (original_file_status="no_original_file", scene_rebound_to=None
+            \u2014 read-back with no path yet leaves it on the checkpoint path, S1).
         overwrite: Replace a same-name checkpoint; the old file is
             renamed to prev_<ts>_<filename> before the new write.
 
@@ -1236,10 +1367,10 @@ def save_checkpoint(name: str | None = None, overwrite: bool = False) -> dict[st
         if untitled:
             out = _err(
                 "untitled_scene",
-                "Scene is untitled \u2014 there is no original file to rebind to. "
-                "Save the scene first, or pass an explicit name to create an "
-                "ad-hoc snapshot.",
-                "scene_checkpoint(name='rescue') for an ad-hoc snapshot",
+                "Scene is untitled \u2014 there is no original file to point "
+                "back at. Save the scene first, or pass an explicit name to "
+                "create a temporary checkpoint.",
+                "scene_checkpoint(name='rescue') for a temporary checkpoint",
             )
             out["original_file_status"] = "no_original_file"
             out["scene_rebound_to"] = None
@@ -1315,8 +1446,8 @@ def save_checkpoint(name: str | None = None, overwrite: bool = False) -> dict[st
 def list_checkpoints() -> dict[str, Any]:
     """List all checkpoints for the current scene state.
 
-    Saved scenes list <scene_dir>/checkpoints; untitled scenes list the
-    workspace ad-hoc dir. Returns dict with checkpoints list and count.
+    Saved scenes list <scene_dir>/checkpoints; a scene never saved to disk
+    lists the workspace directory instead.
     """
     import glob
     import os
@@ -1349,26 +1480,26 @@ def list_checkpoints() -> dict[str, Any]:
 
 
 def rollback_to_checkpoint(filename: str, discard_current_state: bool = False) -> dict[str, Any]:
-    """Roll back to a checkpoint: open it, then rebind to the original path.
+    """Read a checkpoint back: open it, then point the scene at its original path.
 
-    S2 semantics: the scene ends up named after the file it was rolled
-    back *for*, so a later save writes to the original scene file \u2014 not
-    silently to the checkpoint. Untitled scenes / ad-hoc snapshots have
-    no original path, so the scene stays on the checkpoint path (S1) and
-    scene_rebound_to is None.
+    S2 semantics: the scene ends up named after the file it was read *for*,
+    so a later save writes to the original scene file \u2014 not silently to
+    the checkpoint. The point-back happens only when the scene has a file
+    path at read-back time; otherwise the scene stays on the checkpoint
+    path (S1) and scene_rebound_to is None.
 
-    Invariant: before the scene name is rebound, the current in-memory
-    state has been snapshotted (auto_before_rollback via exportAll). If
-    that auto snapshot fails the rollback aborts, unless
+    Invariant: before the scene name is pointed back at the original path,
+    the current scene has been saved to a file first (auto_before_rollback
+    via exportAll). If that save fails the read-back aborts, unless
     discard_current_state=True escapes it (safety_snapshot becomes
     "skipped_by_user").
 
-      For untitled scenes the auto snapshot lands in the workspace
-      ad-hoc checkpoints dir; failure still aborts unless escaped.
+      For a scene never saved to disk, the automatic save lands in the
+      workspace checkpoints directory; failure still aborts unless escaped.
 
-    Honest bounds: snapshots contain no undo history \u2014 call
+    Honest bounds: a checkpoint file contains no undo history \u2014 call
     scene_snapshot afterwards to rebuild context; references are
-    flattened into the snapshot (self-contained, no write-back).
+    flattened into the file (self-contained, no write-back).
     """
     import os
 
@@ -1418,8 +1549,8 @@ def rollback_to_checkpoint(filename: str, discard_current_state: bool = False) -
     if not os.path.exists(cp_path):
         return _rb_error(
             "snapshot_lost",
-            f"Checkpoint snapshot lost (快照已丢失): {filename} — "
-            "file missing, possibly deleted externally",
+            f"Checkpoint file is gone: {filename} \u2014 "
+            "the file is missing, possibly deleted outside Maya",
             scene_before,
             suggestion="re-create the checkpoint with scene_checkpoint",
         )
@@ -1429,14 +1560,14 @@ def rollback_to_checkpoint(filename: str, discard_current_state: bool = False) -
     except Exception as e:
         return _rb_error(
             "snapshot_lost",
-            f"Checkpoint snapshot lost (快照已丢失): {filename} — unreadable: {e}",
+            f"Checkpoint file is gone: {filename} \u2014 unreadable: {e}",
             scene_before,
             suggestion="check filesystem permissions on the checkpoints dir",
         )
     if _MAYA_ASCII_MAGIC not in head:
         return _rb_error(
             "snapshot_lost",
-            f"Checkpoint snapshot lost (\u5feb\u7167\u5df2\u4e22\u5931): {filename} \u2014 missing "
+            f"Checkpoint file is gone: {filename} \u2014 missing "
             "//Maya ASCII header, file was replaced or corrupted",
             scene_before,
             suggestion="delete the corrupt file and re-create the checkpoint",
@@ -1451,20 +1582,20 @@ def rollback_to_checkpoint(filename: str, discard_current_state: bool = False) -
             detail = cause["message"] if isinstance(cause, dict) else str(cause)
             return _rb_error(
                 "auto_snapshot_failed",
-                f"auto_before_rollback snapshot failed, rollback aborted: {detail}",
+                f"The save before the read failed, nothing opened: {detail}",
                 scene_before,
                 aborted=True,
-                suggestion="fix the snapshot failure, or pass "
-                "discard_current_state=True to roll back without "
-                "a safety snapshot",
+                suggestion="fix the save failure, or pass "
+                "discard_current_state=True to open the checkpoint without "
+                "saving the current scene first",
             )
         safety_snapshot = "skipped_by_user"
     else:
         safety_snapshot = auto["path"]
         if discard_current_state:
             warning = (
-                "discard_current_state=True was passed but the safety "
-                "snapshot succeeded; the flag had no effect."
+                "discard_current_state=True was passed but the scene was saved "
+                "anyway; the flag had no effect."
             )
 
     try:
@@ -1486,12 +1617,12 @@ def rollback_to_checkpoint(filename: str, discard_current_state: bool = False) -
             # with prompt=False raises "the -rename flag must be used by
             # itself" (live-verified on Maya 2024; probe artifact pending
             # docs/evidence intake at the next real-Maya window;
-            # the stub never modeled that constraint).
+            # the fake never modeled that constraint).
             cmds.file(rename=scene_before)
         except Exception as e:
             return _rb_error(
                 "rebind_failed",
-                f"Checkpoint opened but rebind to original scene path failed: {e}",
+                f"The checkpoint opened, but pointing the scene back failed: {e}",
                 scene_before,
                 scene_after=_scene_file_path(),
                 safety_snapshot=safety_snapshot,
@@ -1521,7 +1652,7 @@ def rollback_to_checkpoint(filename: str, discard_current_state: bool = False) -
 # P1: Camera / Shot Planning
 # ============================================================
 
-SHOT_TYPES = {
+SHOT_TYPES: dict[str, ShotSpec] = {
     "extreme_wide": {"distance_mult": 8.0, "focal_length": 18, "desc": "极远景 - 建立环境"},
     "wide": {"distance_mult": 5.0, "focal_length": 24, "desc": "远景 - 展示全貌"},
     "medium": {"distance_mult": 3.0, "focal_length": 35, "desc": "中景 - 展示动作"},
@@ -1533,7 +1664,12 @@ SHOT_TYPES = {
 }
 
 
-def create_camera_shot(target, shot_type="medium", name="CAM_shot", angle=None):
+def create_camera_shot(
+    target: str,
+    shot_type: str = "medium",
+    name: str = "CAM_shot",
+    angle: dict[str, float] | None = None,
+) -> dict[str, Any]:
     """Create a camera positioned for a specific shot type.
 
     Args:
@@ -1543,7 +1679,7 @@ def create_camera_shot(target, shot_type="medium", name="CAM_shot", angle=None):
         angle: Optional dict with "azimuth" and "elevation" in degrees.
 
     Returns:
-        dict with camera info.
+        dict with camera info; position and distance are in the scene's working unit.
     """
     if shot_type not in SHOT_TYPES:
         return _err(
@@ -1552,6 +1688,8 @@ def create_camera_shot(target, shot_type="medium", name="CAM_shot", angle=None):
         )
 
     shot = SHOT_TYPES[shot_type]
+    unit_scale = _cm_to_unit_factor()
+    decimals = max(0, math.ceil(1 - math.log10(unit_scale)))  # no coarser than 0.1 cm
 
     # Get target position and size
     try:
@@ -1562,11 +1700,11 @@ def create_camera_shot(target, shot_type="medium", name="CAM_shot", angle=None):
         bbox = fn.boundingBox
         wm = dag.inclusiveMatrix()
 
-        target_pos = [wm[12], wm[13], wm[14]]
+        target_pos = [wm[12] * unit_scale, wm[13] * unit_scale, wm[14] * unit_scale]
         target_size = max(
-            abs(bbox.max[0] - bbox.min[0]),
-            abs(bbox.max[1] - bbox.min[1]),
-            abs(bbox.max[2] - bbox.min[2]),
+            abs(bbox.max[0] - bbox.min[0]) * unit_scale,
+            abs(bbox.max[1] - bbox.min[1]) * unit_scale,
+            abs(bbox.max[2] - bbox.min[2]) * unit_scale,
         )
     except Exception as e:
         return _err(
@@ -1580,8 +1718,6 @@ def create_camera_shot(target, shot_type="medium", name="CAM_shot", angle=None):
     azimuth = (angle or {}).get("azimuth", 30)
     elevation = (angle or {}).get("elevation", 15)
 
-    import math
-
     az_rad = math.radians(azimuth)
     el_rad = math.radians(elevation)
 
@@ -1592,16 +1728,16 @@ def create_camera_shot(target, shot_type="medium", name="CAM_shot", angle=None):
     # Create camera
     cam_transform, cam_shape = cmds.camera(
         name=name,
-        focalLength=shot["focal_length"],
+        focalLength=cast(float, shot["focal_length"]),
         horizontalFilmAperture=1.417,  # 35mm
     )
-    cam_transform = cmds.rename(cam_transform, name) or name
+    cam_transform = cast(str, cmds.rename(cam_transform, name)) or name  # stub None; Maya str
 
     cmds.move(cam_x, cam_y, cam_z, cam_transform)
 
     # Aim at target using orient constraint or manual rotation
     try:
-        cmds.aimConstraint(
+        cmds.aimConstraint(  # type: ignore[call-overload]  # stub wants tuple, call passes list
             target,
             cam_transform,
             aimVector=[0, 0, -1],
@@ -1610,8 +1746,6 @@ def create_camera_shot(target, shot_type="medium", name="CAM_shot", angle=None):
         )
     except Exception:
         # Fallback: calculate rotation manually
-        import math
-
         dx = target_pos[0] - cam_x
         dy = target_pos[1] - cam_y
         dz = target_pos[2] - cam_z
@@ -1627,14 +1761,16 @@ def create_camera_shot(target, shot_type="medium", name="CAM_shot", angle=None):
         "camera": cam_transform,
         "shot_type": shot_type,
         "description": shot["desc"],
-        "position": [round(cam_x, 1), round(cam_y, 1), round(cam_z, 1)],
+        "position": [round(cam_x, decimals), round(cam_y, decimals), round(cam_z, decimals)],
         "focal_length": shot["focal_length"],
-        "distance": round(distance, 1),
+        "distance": round(distance, decimals),
         "target": target,
     }
 
 
-def create_orbit_camera(center, radius=500, frames=120, name="CAM_orbit"):
+def create_orbit_camera(
+    center: list[float], radius: float = 500, frames: int = 120, name: str = "CAM_orbit"
+) -> dict[str, Any]:
     """Create a camera that orbits around a point using keyframes.
 
     Args:
@@ -1649,7 +1785,7 @@ def create_orbit_camera(center, radius=500, frames=120, name="CAM_orbit"):
     import math
 
     cam_transform, cam_shape = cmds.camera(name=name, focalLength=35)
-    cam_transform = cmds.rename(cam_transform, name) or name
+    cam_transform = cast(str, cmds.rename(cam_transform, name)) or name  # stub None; Maya str
 
     # Orbit pivot: locator at the requested center, then aim-constrain to it
     loc = cmds.spaceLocator(name="LOC_%s_target" % name)
@@ -1671,12 +1807,12 @@ def create_orbit_camera(center, radius=500, frames=120, name="CAM_orbit"):
 
     # Set smooth tangents
     cmds.select(cam_transform)
-    cmds.keyTangent(edit=True, itt="auto", ott="auto")
+    cmds.keyTangent(edit=True, itt="auto", ott="auto")  # type: ignore[call-overload]  # doc flags
 
     # Aim constraint at the center locator — failures surface, never swallow
     warnings = []
     try:
-        cmds.aimConstraint(
+        cmds.aimConstraint(  # type: ignore[call-overload]  # stub wants tuple, call passes list
             loc_transform,
             cam_transform,
             aimVector=[0, 0, -1],
@@ -1688,7 +1824,7 @@ def create_orbit_camera(center, radius=500, frames=120, name="CAM_orbit"):
         warnings.append("aimConstraint failed: %s" % e)
 
     # Set playback range
-    cmds.playbackOptions(min=1, max=frames)
+    cmds.playbackOptions(min=1, max=frames)  # type: ignore[call-overload]  # min/max doc flags
 
     return {
         "camera": cam_transform,
@@ -1705,8 +1841,32 @@ def create_orbit_camera(center, radius=500, frames=120, name="CAM_orbit"):
 # P1: Aesthetic Analysis (Enhanced Professional Engine)
 # ============================================================
 
+if TYPE_CHECKING:  # type-only; annotations stay lazy strings at Maya runtime
+    from .scene_module_types import (
+        AestheticDimensions,
+        AestheticScore,
+        AestheticScoreResult,
+        ColorTheoryScore,
+        CurvatureResult,
+        DimensionScore,
+        ImprovementSuggestion,
+        LightingScore,
+        LightPayload,
+        MaterialPayload,
+        MayaStandards,
+        ObjectPayload,
+        ProportionScore,
+        RhythmResult,
+        SamplingInfo,
+        ShotSpec,
+        SilhouetteResult,
+        StyleConsistencyResult,
+        ZoneRecord,
+        _Bounds,
+    )
+
 # Maya production standards (unified, no duplicates)
-_MAYA_STANDARDS = {
+_MAYA_STANDARDS: MayaStandards = {
     # Naming
     "forbidden_prefixes": [
         "pCube",
@@ -1752,8 +1912,8 @@ _MAYA_STANDARDS = {
 }
 
 
-def analyze_aesthetics():
-    """Professional-grade aesthetic analysis with 5 design dimensions.
+def analyze_aesthetics() -> AestheticScoreResult:
+    """Score the scene's look on 5 design dimensions.
 
     Dimensions:
     1. Color Theory (60-30-10 rule, temperature, harmony, saturation, contrast)
@@ -1768,9 +1928,9 @@ def analyze_aesthetics():
     transforms = cmds.ls(type="transform", long=True) or []
 
     mat_data = get_material_map()
-    materials = mat_data.get("materials", [])
+    materials: list[MaterialPayload] = mat_data.get("materials", [])
 
-    objects = []
+    objects: list[ObjectPayload] = []
     scene_min = [float("inf")] * 3
     scene_max = [float("-inf")] * 3
 
@@ -1834,125 +1994,34 @@ def analyze_aesthetics():
         except Exception:
             pass
 
-    light_shapes = cmds.ls(type="light") or []
-    lights = []
-    for ls_name in light_shapes:
-        try:
-            parent = cmds.listRelatives(ls_name, parent=True, fullPath=True) or [ls_name]
-            light_transform = parent[0]
-            ltype = cmds.nodeType(ls_name)
-
-            color = (
-                cmds.getAttr(f"{ls_name}.color")[0]
-                if cmds.objExists(f"{ls_name}.color")
-                else [1, 1, 1]
-            )
-            intensity = (
-                cmds.getAttr(f"{ls_name}.intensity")
-                if cmds.objExists(f"{ls_name}.intensity")
-                else 1.0
-            )
-
-            # Position from transform
-            pos = cmds.xform(light_transform, q=True, ws=True, t=True) or [0, 0, 0]
-            # Rotation from transform (direction)
-            rot = cmds.xform(light_transform, q=True, ws=True, ro=True) or [0, 0, 0]
-
-            # Decay type (0=None, 1=Linear, 2=Quadratic, 3=Cubic)
-            decay = 0
-            if cmds.objExists(f"{ls_name}.decayRate"):
-                decay = cmds.getAttr(f"{ls_name}.decayRate")
-
-            # Shadow
-            shadow_on = True
-            if cmds.objExists(f"{ls_name}.useDepthMapShadow"):
-                shadow_on = bool(cmds.getAttr(f"{ls_name}.useDepthMapShadow"))
-            elif cmds.objExists(f"{ls_name}.useRayTraceShadows"):
-                shadow_on = bool(cmds.getAttr(f"{ls_name}.useRayTraceShadows"))
-
-            # Spotlight cone angle (degrees)
-            cone_angle = None
-            penumbra = None
-            if ltype in ("spotLight",) and cmds.objExists(f"{ls_name}.coneAngle"):
-                cone_angle = cmds.getAttr(f"{ls_name}.coneAngle")
-                if cmds.objExists(f"{ls_name}.penumbraAngle"):
-                    penumbra = cmds.getAttr(f"{ls_name}.penumbraAngle")
-
-            # Area light size
-            area_size = None
-            if ltype in ("areaLight",) and cmds.objExists(f"{ls_name}.areaWidth"):
-                aw = cmds.getAttr(f"{ls_name}.areaWidth")
-                ah = (
-                    cmds.getAttr(f"{ls_name}.areaHeight")
-                    if cmds.objExists(f"{ls_name}.areaHeight")
-                    else aw
-                )
-                area_size = [aw, ah]
-
-            # Diffuse/Specular contribution
-            diffuse = (
-                cmds.getAttr(f"{ls_name}.emitDiffuse")
-                if cmds.objExists(f"{ls_name}.emitDiffuse")
-                else True
-            )
-            specular = (
-                cmds.getAttr(f"{ls_name}.emitSpecular")
-                if cmds.objExists(f"{ls_name}.emitSpecular")
-                else True
-            )
-
-            lights.append(
-                {
-                    "name": light_transform.split("|")[-1],
-                    "type": ltype,
-                    "color": list(color),
-                    "intensity": intensity,
-                    "position": [round(v, 1) for v in pos],
-                    "rotation": [round(v, 1) for v in rot],
-                    "decay": decay,
-                    "shadow": shadow_on,
-                    "cone_angle": round(cone_angle, 1) if cone_angle else None,
-                    "penumbra": round(penumbra, 1) if penumbra else None,
-                    "area_size": area_size,
-                    "diffuse": bool(diffuse),
-                    "specular": bool(specular),
-                }
-            )
-        except Exception:
-            pass
+    # One payload shape for both consumers (#276). The builder is a separate
+    # file of this same injected module, reached through globals() because
+    # mypy checks each file on its own and a direct name would read as
+    # undefined.
+    lights: list[LightPayload] = globals()["collect_light_payloads"]()
 
     if scene_min[0] != float("inf"):
         scene_bounds = {"min": scene_min, "max": scene_max}
     else:
         scene_bounds = {"min": [0, 0, 0], "max": [100, 100, 100]}
 
-    zone_map = None
-    try:
-        zone_data = get_zone_map()
-        if isinstance(zone_data, dict):
-            zone_map = zone_data
-    except Exception:
-        pass
-
-    result = _compute_full_aesthetic_score(materials, objects, scene_bounds, lights, zone_map)
-    result["sampling"] = {
+    score = _compute_full_aesthetic_score(materials, objects, scene_bounds, lights)
+    sampling: SamplingInfo = {
         "checked": len(sampled),
         "skipped": len(transforms) - len(sampled),
         "object_limit": _SAMPLE_AESTHETICS,
     }
-    return result
+    return {**score, "sampling": sampling}
 
 
-def _compute_full_aesthetic_score(materials, objects, scene_bounds, lights, zone_map):
+def _compute_full_aesthetic_score(
+    materials: list[MaterialPayload],
+    objects: list[ObjectPayload],
+    scene_bounds: _Bounds,
+    lights: list[LightPayload],
+) -> AestheticScore:
     """Compute comprehensive aesthetic score across 5 dimensions."""
     PHI = 1.618033988749895
-
-    dimensions = {}
-    dimensions["color_theory"] = _score_color_theory(materials)
-    dimensions["spatial_composition"] = _score_spatial_composition(objects, scene_bounds, PHI)
-    dimensions["proportion_scale"] = _score_proportion_scale(objects)
-    dimensions["lighting_quality"] = _score_lighting_quality(lights)
-    dimensions["visual_flow"] = _score_visual_flow(objects, zone_map)
 
     # Research-based enhancements (Aesthetic3D, arXiv 2016, Tripo3D)
     silhouette = _analyze_silhouette_quality(objects)
@@ -1960,11 +2029,18 @@ def _compute_full_aesthetic_score(materials, objects, scene_bounds, lights, zone
     rhythm = _analyze_spatial_rhythm_enhanced(objects)
     style = _analyze_style_consistency(objects, materials)
 
-    # Integrate into existing dimensions
-    dimensions["proportion_scale"]["silhouette"] = silhouette
-    dimensions["proportion_scale"]["curvature"] = curvature
-    dimensions["visual_flow"]["rhythm_enhanced"] = rhythm
-    dimensions["color_theory"]["style_consistency"] = style
+    # Only three dimensions gain a read, each a different one (AestheticDimensions).
+    dimensions: AestheticDimensions = {
+        "color_theory": {**_score_color_theory(materials), "style_consistency": style},
+        "spatial_composition": _score_spatial_composition(objects, scene_bounds, PHI),
+        "proportion_scale": {
+            **_score_proportion_scale(objects),
+            "silhouette": silhouette,
+            "curvature": curvature,
+        },
+        "lighting_quality": _score_lighting_quality(lights),
+        "visual_flow": {**_score_visual_flow(objects), "rhythm_enhanced": rhythm},
+    }
 
     weights = {
         "color_theory": 0.25,
@@ -1973,7 +2049,14 @@ def _compute_full_aesthetic_score(materials, objects, scene_bounds, lights, zone
         "lighting_quality": 0.15,
         "visual_flow": 0.15,
     }
-    overall = sum(dimensions[d]["score"] * weights[d] for d in dimensions)
+    scores = {
+        "color_theory": dimensions["color_theory"]["score"],
+        "spatial_composition": dimensions["spatial_composition"]["score"],
+        "proportion_scale": dimensions["proportion_scale"]["score"],
+        "lighting_quality": dimensions["lighting_quality"]["score"],
+        "visual_flow": dimensions["visual_flow"]["score"],
+    }
+    overall = sum(scores[d] * weights[d] for d in scores)
 
     if overall >= 90:
         grade = "S"
@@ -1988,27 +2071,27 @@ def _compute_full_aesthetic_score(materials, objects, scene_bounds, lights, zone
     else:
         grade = "F"
 
-    suggestions = []
-    for name, data in sorted(dimensions.items(), key=lambda x: x[1]["score"]):
-        if data["score"] < 70:
+    suggestions: list[ImprovementSuggestion] = []
+    for name, dim_score in sorted(scores.items(), key=lambda x: x[1]):
+        if dim_score < 70:
             suggestions.append(
                 {
                     "dimension": name,
-                    "score": data["score"],
-                    "priority": "high" if data["score"] < 50 else "medium",
+                    "score": dim_score,
+                    "priority": "high" if dim_score < 50 else "medium",
                 }
             )
 
     return {
         "overall_score": round(overall, 1),
         "grade": grade,
-        "dimensions": {k: v["score"] for k, v in dimensions.items()},
+        "dimensions": scores,
         "detail": dimensions,
         "improvement_suggestions": suggestions[:3],
     }
 
 
-def _rgb_to_hsl(r, g, b):
+def _rgb_to_hsl(r: float, g: float, b: float) -> tuple[float, float, float]:
     """RGB [0-1] to HSL (H:0-360, S:0-1, L:0-1)."""
     mx = max(r, g, b)
     mn = min(r, g, b)
@@ -2026,12 +2109,12 @@ def _rgb_to_hsl(r, g, b):
     return (h % 360, s, l)
 
 
-def _rgb_to_hue(rgb):
+def _rgb_to_hue(rgb: list[float]) -> float:
     """Extract hue (0-360) from RGB [0-1]."""
     return _rgb_to_hsl(rgb[0], rgb[1], rgb[2])[0]
 
 
-def _color_temp_k(r, g, b):
+def _color_temp_k(r: float, g: float, b: float) -> float:
     """Estimate color temperature in Kelvin."""
     if r + g + b < 0.01:
         return 6500.0
@@ -2044,16 +2127,16 @@ def _color_temp_k(r, g, b):
         return max(1000, min(12000, 6500 + (1 - ratio) * 3500))
 
 
-def _wcag_luminance(r, g, b):
+def _wcag_luminance(r: float, g: float, b: float) -> float:
     """WCAG 2.0 relative luminance."""
 
-    def linearize(v):
+    def linearize(v: float) -> float:
         return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
 
     return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
 
 
-def _score_color_theory(materials):
+def _score_color_theory(materials: list[MaterialPayload]) -> ColorTheoryScore:
     """Dimension 1: Color Theory analysis."""
     active = [m for m in materials if m.get("object_count", 0) > 0]
     if not active:
@@ -2073,7 +2156,7 @@ def _score_color_theory(materials):
     else:
         sub_scores["60_30_10"] = 40
 
-    warm_w, cool_w = 0, 0
+    warm_w, cool_w = 0.0, 0.0
     for c in colors:
         temp = _color_temp_k(c["color"][0], c["color"][1], c["color"][2])
         if temp < 3700:
@@ -2151,7 +2234,9 @@ def _score_color_theory(materials):
     }
 
 
-def _score_spatial_composition(objects, scene_bounds, PHI):
+def _score_spatial_composition(
+    objects: list[ObjectPayload], scene_bounds: _Bounds, PHI: float
+) -> DimensionScore:
     """Dimension 2: Spatial Composition analysis."""
     sub_scores = {}
     bmin = scene_bounds["min"]
@@ -2184,8 +2269,8 @@ def _score_spatial_composition(objects, scene_bounds, PHI):
         tol = min(span_x, span_z) * 0.10
         grid_x = [bmin[0] + span_x / 3, bmin[0] + span_x * 2 / 3]
         grid_z = [bmin[2] + span_z / 3, bmin[2] + span_z * 2 / 3]
-        aligned_weight = 0
-        total_weight = 0
+        aligned_weight = 0.0
+        total_weight = 0.0
         for obj in objects:
             w = obj["size"]
             total_weight += w
@@ -2201,7 +2286,7 @@ def _score_spatial_composition(objects, scene_bounds, PHI):
         sub_scores["rule_of_thirds"] = 50
 
     if objects:
-        quads = [0, 0, 0, 0]
+        quads = [0.0, 0.0, 0.0, 0.0]
         for obj in objects:
             px, pz = obj["position"][0], obj["position"][2]
             w = obj["size"] * (1.5 if obj.get("is_focal") else 1.0)
@@ -2231,7 +2316,7 @@ def _score_spatial_composition(objects, scene_bounds, PHI):
     }
 
 
-def _score_proportion_scale(objects):
+def _score_proportion_scale(objects: list[ObjectPayload]) -> ProportionScore:
     """Dimension 3: Proportion & Scale analysis."""
     HUMAN_EYE_HEIGHT = 150.0
     HUMAN_REACH_HEIGHT = 200.0
@@ -2283,7 +2368,7 @@ def _score_proportion_scale(objects):
     }
 
 
-def _score_lighting_quality(lights):
+def _score_lighting_quality(lights: list[LightPayload]) -> LightingScore:
     """Dimension 4: Professional Lighting Quality Analysis.
 
     Sub-analyses:
@@ -2297,7 +2382,7 @@ def _score_lighting_quality(lights):
     - Decay rate correctness (physically plausible)
     - Coverage analysis (spatial distribution)
     """
-    sub_scores = {}
+    sub_scores: dict[str, float] = {}
 
     if not lights:
         return {
@@ -2316,7 +2401,9 @@ def _score_lighting_quality(lights):
         }
 
     # --- Layer classification ---
-    layers = {"key": [], "fill": [], "rim": [], "accent": [], "other": []}
+    layers: dict[str, list[LightPayload]] = {
+        name: [] for name in ("key", "fill", "rim", "accent", "other")
+    }
     for light in lights:
         name_l = light["name"].lower()
         if any(kw in name_l for kw in ["key", "main", "primary", "hero"]):
@@ -2534,7 +2621,7 @@ def _score_lighting_quality(lights):
     }
 
 
-def _score_visual_flow(objects, zone_map):
+def _score_visual_flow(objects: list[ObjectPayload]) -> DimensionScore:
     """Dimension 5: Visual Flow analysis."""
     sub_scores = {}
 
@@ -2643,7 +2730,7 @@ def _score_visual_flow(objects, zone_map):
 # ============================================================
 
 
-def _analyze_silhouette_quality(objects):
+def _analyze_silhouette_quality(objects: list[ObjectPayload]) -> SilhouetteResult:
     """Analyze silhouette quality of objects.
 
     Research basis: Aesthetic3D (ACM 2026) shows that silhouette recognition
@@ -2701,7 +2788,7 @@ def _analyze_silhouette_quality(objects):
     }
 
 
-def _analyze_curvature_distribution(objects):
+def _analyze_curvature_distribution(objects: list[ObjectPayload]) -> CurvatureResult:
     """Analyze geometric curvature distribution for aesthetic quality.
 
     Research basis: "A Perceptual Aesthetics Measure for 3D Shapes" (arXiv 2016)
@@ -2742,7 +2829,7 @@ def _analyze_curvature_distribution(objects):
     }
 
 
-def _analyze_spatial_rhythm_enhanced(objects):
+def _analyze_spatial_rhythm_enhanced(objects: list[ObjectPayload]) -> RhythmResult:
     """Enhanced spatial rhythm analysis with compression/release patterns.
 
     Research basis: "Narrative Through Level Design" (2025) and
@@ -2828,7 +2915,9 @@ def _analyze_spatial_rhythm_enhanced(objects):
     }
 
 
-def _analyze_style_consistency(objects, materials):
+def _analyze_style_consistency(
+    objects: list[ObjectPayload], materials: list[MaterialPayload]
+) -> StyleConsistencyResult:
     """Analyze style consistency across the scene.
 
     Research basis: Tripo3D "Smart Mesh Building" guide emphasizes that
@@ -2901,12 +2990,12 @@ def _analyze_style_consistency(objects, materials):
     }
 
 
-def scene_review(checks=None):
-    """Universal Maya scene audit with integrated aesthetic + lighting review.
+def scene_review(checks: list[str] | None = None) -> dict[str, Any]:
+    """Check a whole Maya scene, including looks and lighting.
 
-    Reviews scene integrity after MCP operations. Detects spatial conflicts,
-    naming violations, componentization issues, architectural problems,
-    aesthetic quality (5 dimensions), lighting quality, and scene organization.
+    Runs after MCP operations. Finds spatial clashes, naming problems,
+    grouping problems, structural problems, look quality (5 dimensions),
+    lighting quality, and scene organization.
 
     Args:
         checks: list of check names. If None, runs all.
@@ -2932,7 +3021,7 @@ def scene_review(checks=None):
             "organization",
         ]
 
-    result = {"checks": {}, "issues": [], "score": 0}
+    result: dict[str, Any] = {"checks": {}, "issues": [], "score": 0}
     total_score = 0
     max_score = 0
 
@@ -3065,7 +3154,7 @@ def scene_review(checks=None):
         conflicts = []
 
         sample = transforms[:_SAMPLE_CONFLICTS]
-        obj_bounds = {}
+        obj_bounds: dict[str, dict[str, Any]] = {}
         for t in sample:
             try:
                 sel = om2.MSelectionList()
@@ -3191,7 +3280,7 @@ def scene_review(checks=None):
             "coverage": round(coverage, 3),
         }
 
-    # === NAMING CONVENTION (5 pts) ===
+    # === Naming rules (5 pts) ===
     if "naming" in checks:
         max_score += 5
         bad_names = []
@@ -3428,49 +3517,11 @@ def scene_review(checks=None):
                     }
                 )
             else:
-                # Gather light data for analysis
-                lights_data = []
-                for ls_name in light_shapes:
-                    try:
-                        parent = cmds.listRelatives(ls_name, parent=True, fullPath=True) or [
-                            ls_name
-                        ]
-                        lt = parent[0].split("|")[-1]
-                        ltype = cmds.nodeType(ls_name)
-                        color = (
-                            cmds.getAttr("%s.color" % ls_name)[0]
-                            if cmds.objExists("%s.color" % ls_name)
-                            else [1, 1, 1]
-                        )
-                        intensity = (
-                            cmds.getAttr("%s.intensity" % ls_name)
-                            if cmds.objExists("%s.intensity" % ls_name)
-                            else 1.0
-                        )
-                        pos = cmds.xform(lt, q=True, ws=True, t=True) or [0, 0, 0]
-                        decay = (
-                            cmds.getAttr("%s.decayRate" % ls_name)
-                            if cmds.objExists("%s.decayRate" % ls_name)
-                            else 0
-                        )
-                        shadow = (
-                            bool(cmds.getAttr("%s.useDepthMapShadow" % ls_name))
-                            if cmds.objExists("%s.useDepthMapShadow" % ls_name)
-                            else False
-                        )
-                        lights_data.append(
-                            {
-                                "name": lt,
-                                "type": ltype,
-                                "color": list(color),
-                                "intensity": intensity,
-                                "position": list(pos),
-                                "decay": decay,
-                                "shadow": shadow,
-                            }
-                        )
-                    except Exception:
-                        pass
+                # Same builder as analyze_aesthetics (#276): the lighting
+                # check scores the same payload the aesthetic dimension does.
+                # The already-read shape list goes in, so this does not list
+                # the lights a second time.
+                lights_data: list[LightPayload] = globals()["collect_light_payloads"](light_shapes)
 
                 # Use the lighting quality scorer
                 lq = _score_lighting_quality(lights_data)
@@ -3536,7 +3587,7 @@ def scene_review(checks=None):
         max_score += 10
         pts = 10
 
-        org_issues = []
+        org_issues: list[dict[str, Any]] = []
 
         # Check 1: Objects with meaningless names in wrong positions
         # Detect objects like GRP_left_arch2 that are placed at world center
@@ -3604,7 +3655,7 @@ def scene_review(checks=None):
                 )
 
         # Check 4: Naming consistency (are objects using consistent prefixes?)
-        prefix_counts = {}
+        prefix_counts: dict[str, int] = {}
         for t in transforms:
             short = t.split("|")[-1]
             parts = short.split("_")
@@ -3680,8 +3731,8 @@ def scene_review(checks=None):
 # ============================================================
 
 
-def scene_plan(objective=None, auto_fix=False):
-    """Holistic scene planning with organization validation and layout suggestions.
+def scene_plan(objective: str | None = None, auto_fix: bool = False) -> dict[str, Any]:
+    """Plan a scene layout: organization checks plus layout suggestions.
 
     Based on research findings:
     - Blockout-first methodology (validate proportions before detail)
@@ -3704,7 +3755,7 @@ def scene_plan(objective=None, auto_fix=False):
         - conflict_prevention: potential issues before they happen
         - action_plan: step-by-step execution plan
     """
-    result = {
+    result: dict[str, Any] = {
         "organization_status": {},
         "zone_analysis": {},
         "layout_suggestions": [],
@@ -3720,7 +3771,7 @@ def scene_plan(objective=None, auto_fix=False):
 
     # Auto-fix if requested
     if auto_fix and org.get("issues"):
-        fix_log = _auto_fix_organization(org["issues"], transforms)
+        fix_log = _auto_fix_organization(org["issues"])
         result["auto_fix_log"] = fix_log
 
     # === 2. ZONE ANALYSIS ===
@@ -3779,10 +3830,10 @@ def scene_plan(objective=None, auto_fix=False):
     return result
 
 
-def _check_organization(transforms):
+def _check_organization(transforms: list[str]) -> dict[str, Any]:
     """Check scene organization health."""
-    issues = []
-    stats = {
+    issues: list[dict[str, str]] = []
+    stats: dict[str, int] = {
         "total_objects": len(transforms),
         "root_objects": 0,
         "grouped_objects": 0,
@@ -4009,7 +4060,7 @@ _GROUP_RULES = {
 }
 
 
-def _categorize_object(name):
+def _categorize_object(name: str) -> str:
     """Categorize an object by its name using intelligent keyword matching.
 
     Returns the target GRP_ group name, or "GRP_misc" if no match.
@@ -4032,7 +4083,7 @@ def _categorize_object(name):
     return best_group
 
 
-def _auto_fix_organization(issues, transforms):
+def _auto_fix_organization(issues: list[dict[str, str]]) -> list[dict[str, str]]:
     """Auto-fix organization issues with intelligent categorization.
 
     Enhanced with:
@@ -4041,8 +4092,8 @@ def _auto_fix_organization(issues, transforms):
     - Safe reparenting with error handling
     - Detailed action log for transparency
     """
-    log = []
-    created_groups = set()
+    log: list[dict[str, str]] = []
+    created_groups: set[str] = set()
 
     for issue in issues:
         if issue["type"] == "default_name":
@@ -4112,7 +4163,7 @@ def _auto_fix_organization(issues, transforms):
     return log
 
 
-def _analyze_group_layout(transforms):
+def _analyze_group_layout(transforms: list[str]) -> dict[str, Any]:
     """Analyze layout at the group level for spatial-aesthetic optimization.
 
     Based on research:
@@ -4125,7 +4176,7 @@ def _analyze_group_layout(transforms):
         dict with group analysis, positioning suggestions, and zone compliance.
     """
     # Collect groups and their children
-    groups = {}
+    groups: dict[str, dict[str, Any]] = {}
     for t in transforms:
         short = t.split("|")[-1]
         if short.startswith("GRP_") and t.count("|") <= 2:  # Top-level or 2nd-level groups
@@ -4175,7 +4226,7 @@ def _analyze_group_layout(transforms):
                 pass
 
     # Analyze group positioning
-    suggestions = []
+    suggestions: list[dict[str, Any]] = []
     group_list = list(groups.values())
 
     # Check for groups at origin (likely misplaced)
@@ -4212,7 +4263,7 @@ def _analyze_group_layout(transforms):
                 )
 
     # Check zone compliance
-    zone_compliance = {}
+    zone_compliance: dict[str, list[str]] = {}
     for g in group_list:
         hint = g["zone_hint"]
         if hint not in zone_compliance:
@@ -4227,8 +4278,8 @@ def _analyze_group_layout(transforms):
     }
 
 
-def _get_zone_hint(group_name):
-    """Determine which zone a group belongs to based on its name."""
+def _get_zone_hint(group_name: str) -> str:
+    """Work out which of the plan's 8 zones a group belongs to, from its name."""
     name = group_name.lower()
     if any(kw in name for kw in ["shell", "facade", "exterior", "wall", "floor"]):
         return "structure"
@@ -4248,7 +4299,7 @@ def _get_zone_hint(group_name):
         return "other"
 
 
-def _parse_objective(objective):
+def _parse_objective(objective: str | None) -> list[dict[str, Any]]:
     """Parse natural language objective into structured plan steps.
 
     Based on research: translate design intent into actionable geometry operations.
@@ -4260,7 +4311,7 @@ def _parse_objective(objective):
     if not objective:
         return []
 
-    steps = []
+    steps: list[dict[str, Any]] = []
     obj_lower = objective.lower()
 
     # Detect zone targets
@@ -4274,7 +4325,7 @@ def _parse_objective(objective):
         "shell": ["wall", "floor", "ceiling", "structure", "墙体", "地面"],
     }
 
-    detected_zones = []
+    detected_zones: list[str] = []
     for zone, keywords in zone_keywords.items():
         if any(kw in obj_lower for kw in keywords):
             detected_zones.append(zone)
@@ -4288,7 +4339,7 @@ def _parse_objective(objective):
         "review": ["check", "review", "audit", "检查", "审核"],
     }
 
-    detected_actions = []
+    detected_actions: list[str] = []
     for action, keywords in action_keywords.items():
         if any(kw in obj_lower for kw in keywords):
             detected_actions.append(action)
@@ -4344,7 +4395,7 @@ def _parse_objective(objective):
     return steps
 
 
-def _analyze_zone_balance(zone_data):
+def _analyze_zone_balance(zone_data: dict[str, Any]) -> dict[str, Any]:
     """Analyze zone coverage and spatial balance."""
     zones = zone_data.get("zones", [])
     unassigned = zone_data.get("unassigned_count", 0)
@@ -4357,7 +4408,7 @@ def _analyze_zone_balance(zone_data):
     coverage = 1.0 - (unassigned / total) if total > 0 else 0
 
     # Check zone distribution
-    zone_counts = {}
+    zone_counts: dict[str, int] = {}
     for zone in zones:
         zname = zone.get("name", "unknown")
         zone_counts[zname] = zone.get("object_count", 0)
@@ -4383,12 +4434,12 @@ def _analyze_zone_balance(zone_data):
     }
 
 
-def _suggest_layout(transforms, zone_data):
+def _suggest_layout(transforms: list[str], zone_data: dict[str, Any]) -> list[dict[str, Any]]:
     """Suggest layout improvements based on current scene state."""
-    suggestions = []
+    suggestions: list[dict[str, Any]] = []
 
     # Find objects and their positions
-    objects = []
+    objects: list[dict[str, Any]] = []
     for t in transforms[:_SAMPLE_LAYOUT]:
         try:
             sel = om2.MSelectionList()
@@ -4453,12 +4504,12 @@ def _suggest_layout(transforms, zone_data):
     return suggestions[:10]
 
 
-def _predict_conflicts(transforms):
+def _predict_conflicts(transforms: list[str]) -> list[dict[str, Any]]:
     """Predict potential spatial conflicts before they happen."""
-    conflicts = []
+    conflicts: list[dict[str, Any]] = []
 
-    # Get bounds for all objects (world-space via 8-corner transform)
-    obj_bounds = {}
+    # Get bounds for all objects (world-space, shape boxes transformed once)
+    obj_bounds: dict[str, dict[str, Any]] = {}
     for t in transforms[:_SAMPLE_CONFLICTS]:
         try:
             sel = om2.MSelectionList()
@@ -4476,7 +4527,7 @@ def _predict_conflicts(transforms):
             pass
 
     # Check for near-miss collisions (within 10cm tolerance)
-    checked = set()
+    checked: set[tuple[str, str]] = set()
     for path_a, ba in obj_bounds.items():
         for path_b, bb in obj_bounds.items():
             if path_a >= path_b:
@@ -4513,9 +4564,9 @@ def _predict_conflicts(transforms):
     return conflicts[:5]
 
 
-def _generate_action_plan(plan_data, objective):
+def _generate_action_plan(plan_data: dict[str, Any], objective: str | None) -> list[dict[str, Any]]:
     """Generate step-by-step action plan based on analysis and objective."""
-    actions = []
+    actions: list[dict[str, Any]] = []
     step = 1
 
     # Fix organization first

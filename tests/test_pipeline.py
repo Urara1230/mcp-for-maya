@@ -24,17 +24,22 @@ from mcp.types import CallToolRequestParams
 
 from maya_mcp_server.pipeline import (
     POLICY_ENV_FLAGS,
+    SAFE_MODE_ENV_FLAG,
     TOOL_ANNOTATIONS,
     SecurityPipeline,
     policy_disabled_tools,
+    safe_mode_enabled,
     tool_annotations,
 )
 from maya_mcp_server.security import (
+    SAFE_MODE_BOUNDARY_LINE,
+    SAFE_MODE_TOOLS,
     AuditLogger,
     InputValidationError,
     PatternBlockedError,
     PolicyDisabledError,
     RateLimitExceededError,
+    SafeModeRejectedError,
     SecurityConfig,
     SessionLookupError,
 )
@@ -471,15 +476,16 @@ async def test_in_tool_pipeline_error_counts_as_error(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# D-207 7: strict policy mode. Stub tier, in CI: assert the flag bites and
-# assert the read-only surface is untouched. A guardrail with no acceptance
-# test is an adoption without acceptance.
+# D-207 7: strict policy mode. Fake Maya layer, in CI: assert the flag bites and
+# assert the read-only surface is untouched. A guard against misuse with no
+# acceptance test is an adoption without acceptance.
 # ---------------------------------------------------------------------------
 
 
 class _FakeTool:
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, description: str | None = None) -> None:
         self.name = name
+        self.description = description
 
 
 def _list_ctx() -> MiddlewareContext:
@@ -497,7 +503,7 @@ ALL_TOOLS = tuple(TOOL_ANNOTATIONS)
 
 
 class TestStrictPolicyMode:
-    """operator-side misuse guardrails (D-207 1) - not a hostile-agent boundary."""
+    """operator-side guards against misuse (D-207 1) - not a boundary against a hostile agent."""
 
     @pytest.mark.parametrize(
         "flag,tool",
@@ -527,7 +533,7 @@ class TestStrictPolicyMode:
     async def test_read_only_surface_is_unaffected(self, tmp_path, monkeypatch):
         """The guard narrows the dangerous tools only. A read-class tool still
         dispatches with every flag on - otherwise the flag would be a mute
-        button rather than a guardrail."""
+        button rather than a guard against misuse."""
         for flag in POLICY_ENV_FLAGS:
             monkeypatch.setenv(flag, "1")
         pipe, _audit, log = _pipeline(tmp_path)
@@ -583,3 +589,391 @@ class TestStrictPolicyMode:
         fails rather than letting the umbrella quietly mean less than it says."""
         destructive = {n for n, a in TOOL_ANNOTATIONS.items() if a.destructive_hint}
         assert destructive == POLICY_ENV_FLAGS["MAYA_MCP_DISABLE_ARBITRARY"]
+
+
+# ---------------------------------------------------------------------------
+# T1: safe_mode plumbing - opt-in code allowlist after the pattern scan, before
+# dispatch. Catches slips, not a boundary.
+# ---------------------------------------------------------------------------
+
+
+class TestSafeModeGate:
+    @pytest.mark.parametrize("value", ["", "0", "false", "no", "off", "  "])
+    def test_falsy_values_do_not_enable(self, value):
+        assert safe_mode_enabled({SAFE_MODE_ENV_FLAG: value}) is False
+
+    @pytest.mark.parametrize("value", ["1", "TRUE", "yes", " On "])
+    def test_truthy_values_enable(self, value):
+        assert safe_mode_enabled({SAFE_MODE_ENV_FLAG: value}) is True
+
+    def test_flag_is_not_a_policy_flag(self):
+        assert SAFE_MODE_ENV_FLAG not in POLICY_ENV_FLAGS
+
+    async def test_flag_off_leaves_the_stage_inert(self, tmp_path, monkeypatch):
+        monkeypatch.delenv(SAFE_MODE_ENV_FLAG, raising=False)
+        pipe, _audit, log = _pipeline(tmp_path)
+        calls = []
+
+        async def _next(context):
+            calls.append(context)
+            return ToolResult(content="ok")
+
+        await pipe.on_call_tool(_ctx("execute_code", {"code": "import os"}), _next)
+        assert len(calls) == 1
+        assert _read_events(log)[-1]["outcome"] == "success"
+
+    async def test_allowlisted_code_reaches_backend(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        pipe, _audit, _log = _pipeline(tmp_path)
+        calls = []
+
+        async def _next(context):
+            calls.append(context)
+            return ToolResult(content="ok")
+
+        await pipe.on_call_tool(
+            _ctx("execute_code", {"code": "import maya.cmds as cmds; cmds.ls()"}),
+            _next,
+        )
+        assert len(calls) == 1
+
+    async def test_unsafe_import_rejected_before_dispatch(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        pipe, _audit, log = _pipeline(tmp_path)
+        calls = []
+
+        async def _next(context):
+            calls.append(context)
+            return ToolResult(content="ok")
+
+        with pytest.raises(SafeModeRejectedError) as ei:
+            await pipe.on_call_tool(_ctx("execute_code", {"code": "import os"}), _next)
+        assert ei.value.code == "safe_mode_rejected"
+        assert "safe-mode-import" in str(ei.value)
+        assert "MAYA_MCP_SAFE_MODE" in str(ei.value)
+        assert calls == [], "the backend must never see a rejected payload"
+        ev = _read_events(log)[-1]
+        assert ev["outcome"] == "rejected"
+        assert any(w["rule_id"] == "safe-mode-import" for w in ev["warnings"])
+
+    async def test_write_module_code_is_gated_identically(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        pipe, _audit, log = _pipeline(tmp_path)
+        with pytest.raises(SafeModeRejectedError):
+            await pipe.on_call_tool(
+                _ctx("write_module", {"name": "m", "code": "import os"}),
+                _ok_next,
+            )
+        assert _read_events(log)[-1]["outcome"] == "rejected"
+
+    async def test_non_code_tools_are_unaffected(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        pipe, _audit, _log = _pipeline(tmp_path)
+        calls = []
+
+        async def _next(context):
+            calls.append(context)
+            return ToolResult(content="ok")
+
+        await pipe.on_call_tool(_ctx("scene_inspect", {"target": "import os"}), _next)
+        assert len(calls) == 1
+
+    async def test_disable_flag_wins_before_safe_mode(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("MAYA_MCP_DISABLE_EXECUTE", "1")
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        pipe, _audit, _log = _pipeline(tmp_path)
+        with pytest.raises(PolicyDisabledError):
+            await pipe.on_call_tool(_ctx("execute_code", {"code": "import os"}), _ok_next)
+
+    async def test_tools_list_still_lists_gated_tools(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        pipe, _audit, _log = _pipeline(tmp_path)
+        listed = await pipe.on_list_tools(_list_ctx(), _listing(*ALL_TOOLS))
+        names = {t.name for t in listed}
+        assert {"execute_code", "write_module"} <= names
+
+    async def test_disable_removes_tool_before_safe_mode_on_listing(self, tmp_path, monkeypatch):
+        # AC composition order: DISABLE removes from tools/list; safe_mode only
+        # narrows the payloads of the tools that remain visible.
+        monkeypatch.setenv("MAYA_MCP_DISABLE_EXECUTE", "1")
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        pipe, _audit, _log = _pipeline(tmp_path)
+        listed = await pipe.on_list_tools(_list_ctx(), _listing(*ALL_TOOLS))
+        names = {t.name for t in listed}
+        assert "execute_code" not in names
+        assert "write_module" in names
+
+    # --- T2: the full deny-by-default matrix rides the same stage ---
+
+    @pytest.mark.parametrize(
+        "code, rule_id",
+        [
+            ("import os", "safe-mode-import"),
+            ("open('x')", "safe-mode-builtin"),
+            ("__builtins__['eval']('1+1')", "safe-mode-builtins"),
+            ("().__class__.__base__.__subclasses__()", "safe-mode-dunder"),
+            ("with m:\n    pass", "safe-mode-node"),
+        ],
+        ids=["import", "builtin", "builtins", "dunder", "node"],
+    )
+    async def test_rule_matrix_rejects_before_dispatch(self, tmp_path, monkeypatch, code, rule_id):
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        pipe, _audit, log = _pipeline(tmp_path)
+        calls = []
+
+        async def _next(context):
+            calls.append(context)
+            return ToolResult(content="ok")
+
+        with pytest.raises(SafeModeRejectedError):
+            await pipe.on_call_tool(_ctx("execute_code", {"code": code}), _next)
+        assert calls == [], "the backend must never see a rejected payload"
+        ev = _read_events(log)[-1]
+        assert ev["outcome"] == "rejected"
+        # AC: every rule-table entry's exact rule_id reaches the call-record row,
+        # not just the import class the T1 test already pins.
+        assert any(w["rule_id"] == rule_id for w in ev["warnings"])
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "def f():\n    import os\nf()",
+            "def f():\n    open('x')",
+            "class C:\n    import os",
+            "f = lambda: getattr(x, 'y')",
+        ],
+        ids=["nested-def-import", "nested-def-builtin", "nested-class-import", "lambda-builtin"],
+    )
+    async def test_recursion_inside_nested_scopes_is_gated(self, tmp_path, monkeypatch, code):
+        # AC: def/class/lambda bodies are checked under the same rules — an
+        # escape hiding inside a nested scope cannot pass the gate.
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        pipe, _audit, log = _pipeline(tmp_path)
+        calls = []
+
+        async def _next(context):
+            calls.append(context)
+            return ToolResult(content="ok")
+
+        with pytest.raises(SafeModeRejectedError):
+            await pipe.on_call_tool(_ctx("execute_code", {"code": code}), _next)
+        assert calls == []
+        assert _read_events(log)[-1]["outcome"] == "rejected"
+
+    async def test_nested_scope_allowlisted_code_reaches_backend(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        pipe, _audit, _log = _pipeline(tmp_path)
+        calls = []
+
+        async def _next(context):
+            calls.append(context)
+            return ToolResult(content="ok")
+
+        await pipe.on_call_tool(
+            _ctx(
+                "execute_code",
+                {"code": "def f():\n    import maya.cmds as cmds\n    return cmds.ls()\nf()"},
+            ),
+            _next,
+        )
+        assert len(calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# T3: safe_mode disclosure surfaces. Successful gated calls carry
+# mode: "safe" on their structured payload; tools/list descriptions gain a
+# a `Boundary:` line while the flag is on. Both are absent when the flag is off
+# and neither touches rejections, errors, or other tools.
+# ---------------------------------------------------------------------------
+
+
+class TestSafeModeDisclosure:
+    @pytest.mark.parametrize("tool", ["execute_code", "write_module"])
+    async def test_success_result_carries_mode_field(self, tmp_path, monkeypatch, tool):
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        pipe, _audit, _log = _pipeline(tmp_path)
+        args = {"name": "m", "code": "x = 1"} if tool == "write_module" else {"code": "x = 1"}
+        result = await pipe.on_call_tool(_ctx(tool, args), _ok_next)
+        assert result.structured_content["mode"] == "safe"
+        assert result.content[0].text == "ok"
+
+    async def test_mode_field_merges_into_dict_payload(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        pipe, _audit, _log = _pipeline(tmp_path)
+
+        async def _dict_next(context):
+            return ToolResult(
+                content='{"nodes": ["a"]}',
+                structured_content={"nodes": ["a"]},
+            )
+
+        result = await pipe.on_call_tool(_ctx("execute_code", {"code": "x = 1"}), _dict_next)
+        assert result.structured_content == {"nodes": ["a"], "mode": "safe"}
+        # the content blocks stay the JSON mirror of the structured payload
+        # (fastmcp's invariant) — mode is visible to text consumers too
+        assert json.loads(result.content[0].text) == {
+            "nodes": ["a"],
+            "mode": "safe",
+        }
+
+    async def test_flag_off_adds_no_mode_field(self, tmp_path, monkeypatch):
+        monkeypatch.delenv(SAFE_MODE_ENV_FLAG, raising=False)
+        pipe, _audit, _log = _pipeline(tmp_path)
+        for tool in SAFE_MODE_TOOLS:
+            args = {"name": "m", "code": "x = 1"} if tool == "write_module" else {"code": "x = 1"}
+            result = await pipe.on_call_tool(_ctx(tool, args), _ok_next)
+            assert result.structured_content is None, (
+                f"{tool}: no mode field may be added when the flag is off"
+            )
+        result = await pipe.on_call_tool(
+            _ctx("execute_code", {"code": "x = 1"}),
+            _domain_error_next(),
+        )
+        assert "mode" not in (result.structured_content or {})
+
+    async def test_rejection_never_carries_mode(self, tmp_path, monkeypatch):
+        """A rejection leaves the pipeline as a raised PipelineError — there
+        is no ToolResult for a mode field to ride on."""
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        pipe, _audit, _log = _pipeline(tmp_path)
+        with pytest.raises(SafeModeRejectedError):
+            await pipe.on_call_tool(_ctx("execute_code", {"code": "import os"}), _ok_next)
+
+    async def test_domain_error_result_gets_no_mode(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        pipe, _audit, _log = _pipeline(tmp_path)
+        result = await pipe.on_call_tool(
+            _ctx("execute_code", {"code": "x = 1"}), _domain_error_next()
+        )
+        assert result.structured_content == {"error": {"code": "x", "message": "boom"}}
+
+    async def test_mode_field_only_on_gated_tools(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        pipe, _audit, _log = _pipeline(tmp_path)
+        result = await pipe.on_call_tool(_ctx("scene_snapshot", {}), _ok_next)
+        assert result.structured_content is None
+
+    async def test_boundary_line_appended_only_when_flag_on(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        pipe, _audit, _log = _pipeline(tmp_path)
+
+        async def _next(context):
+            return [
+                _FakeTool("execute_code", "Execute Python code."),
+                _FakeTool("write_module", "Register a module."),
+                _FakeTool("scene_snapshot", "Snapshot the scene."),
+            ]
+
+        listed = await pipe.on_list_tools(_list_ctx(), _next)
+        by_name = {t.name: t for t in listed}
+        for gated in ("execute_code", "write_module"):
+            assert SAFE_MODE_BOUNDARY_LINE in by_name[gated].description
+            assert by_name[gated].description.count(SAFE_MODE_BOUNDARY_LINE) == 1
+        assert SAFE_MODE_BOUNDARY_LINE not in by_name["scene_snapshot"].description
+
+    async def test_flag_off_leaves_descriptions_unchanged(self, tmp_path, monkeypatch):
+        monkeypatch.delenv(SAFE_MODE_ENV_FLAG, raising=False)
+        pipe, _audit, _log = _pipeline(tmp_path)
+
+        async def _next(context):
+            return [
+                _FakeTool("execute_code", "Execute Python code."),
+                _FakeTool("write_module", "Register a module."),
+            ]
+
+        listed = await pipe.on_list_tools(_list_ctx(), _next)
+        for tool in listed:
+            assert SAFE_MODE_BOUNDARY_LINE not in tool.description
+
+    async def test_original_tool_instances_are_not_mutated(self, tmp_path, monkeypatch):
+        """The `Boundary:` line rides a clone — the registry's Tool objects must
+        stay flag-off clean or the disclosure would leak into the next listing."""
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        pipe, _audit, _log = _pipeline(tmp_path)
+        original = _FakeTool("execute_code", "Execute Python code.")
+
+        async def _next(context):
+            return [original]
+
+        listed = await pipe.on_list_tools(_list_ctx(), _next)
+        assert original.description == "Execute Python code."
+        assert listed[0] is not original
+        assert SAFE_MODE_BOUNDARY_LINE in listed[0].description
+
+    async def test_disabled_tool_does_not_gain_the_line(self, tmp_path, monkeypatch):
+        """Composition: DISABLE removes the tool entirely, so there is no
+        description left for the `Boundary:` line to land on."""
+        monkeypatch.setenv("MAYA_MCP_DISABLE_EXECUTE", "1")
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        pipe, _audit, _log = _pipeline(tmp_path)
+
+        async def _next(context):
+            return [
+                _FakeTool("execute_code", "Execute Python code."),
+                _FakeTool("write_module", "Register a module."),
+            ]
+
+        listed = await pipe.on_list_tools(_list_ctx(), _next)
+        by_name = {t.name: t for t in listed}
+        assert "execute_code" not in by_name
+        assert SAFE_MODE_BOUNDARY_LINE in by_name["write_module"].description
+
+    async def test_real_tool_descriptions_gain_the_line(self, tmp_path, monkeypatch):
+        """Seam B end-to-end shape: the registered execute_code/write_module
+        descriptions must take the line without losing their fields."""
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        from maya_mcp_server.server import mcp
+
+        real_tools = [
+            await mcp.get_tool("execute_code"),
+            await mcp.get_tool("write_module"),
+        ]
+        pipe, _audit, _log = _pipeline(tmp_path)
+
+        async def _next(context):
+            return real_tools
+
+        listed = await pipe.on_list_tools(_list_ctx(), _next)
+        for listed_tool, original in zip(listed, real_tools, strict=True):
+            assert SAFE_MODE_BOUNDARY_LINE in listed_tool.description
+            assert listed_tool.description.startswith(original.description.rstrip()[:40])
+            assert listed_tool.name == original.name
+            assert listed_tool.parameters == original.parameters
+        assert all(SAFE_MODE_BOUNDARY_LINE not in (t.description or "") for t in real_tools)
+
+    async def test_error_result_keeps_payload_without_mode(self, tmp_path, monkeypatch):
+        """A result flagged is_error is not a success response, so it must not
+        gain the mode field. (The bare is_error flag is not visible to
+        _result_is_error, which reads the protocol camelCase / payload form.)"""
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+
+        async def _error_next(context):
+            return ToolResult(content="backend said no", is_error=True)
+
+        pipe, _audit, _log = _pipeline(tmp_path)
+        result = await pipe.on_call_tool(_ctx("execute_code", {"code": "x = 1"}), _error_next)
+        assert result.structured_content is None
+        assert result.content[0].text == "backend said no"
+
+    async def test_wrapped_confirmation_keeps_plain_text(self, tmp_path, monkeypatch):
+        """write_module's wrapped string keeps its plain-text confirmation:
+        the disclosure adds the structured field, it does not reword the tool."""
+        monkeypatch.setenv(SAFE_MODE_ENV_FLAG, "1")
+        from maya_mcp_server.server import mcp
+
+        write_tool = await mcp.get_tool("write_module")
+        original = write_tool.convert_result("Module 'm' registered")
+
+        async def _next(context):
+            return original
+
+        pipe, _audit, _log = _pipeline(tmp_path)
+        result = await pipe.on_call_tool(
+            _ctx("write_module", {"name": "m", "code": "x = 1"}), _next
+        )
+        assert result.content[0].text == "Module 'm' registered"
+        assert result.structured_content == {
+            "result": "Module 'm' registered",
+            "mode": "safe",
+        }
+        assert result.meta == original.meta

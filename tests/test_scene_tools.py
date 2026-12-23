@@ -24,8 +24,9 @@ from maya_mcp_server.scene_tools import (
 
 
 class TestInjectionHygiene:
-    """D-082a: native-channel temp-file injection must be mkstemp-unique,
-    permission-restricted, and unlinked on every path."""
+    """D-082a: on the native port, large source goes through a temp file first;
+    that file must be mkstemp-unique, permission-restricted, and deleted on
+    every path."""
 
     async def test_native_channel_tmpfile_lifecycle(self, monkeypatch):
         import os
@@ -252,7 +253,7 @@ class TestCosFormatterIntegration:
             {"name": "entrance", "objects": ["entrance_door"], "center": [0, 0, 500]},
             {"name": "ip_core", "objects": ["kitty_figure"], "center": [0, 0, 300]},
         ]
-        result = format_scene_cos(scene, zones=zones)
+        result = format_scene_cos(scene, zones=zones, scene_modified=False)
         assert "SCENE[3obj, 3zones]" in result
         assert "store_shell" in result
         assert "kitty_figure" in result

@@ -28,6 +28,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # merge-base resolution for the assets guard (D-113)
+          persist-credentials: false
       - uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
         with:
           enable-cache: true
@@ -35,14 +36,14 @@ jobs:
         with:
           python-version: "3.x"
       - name: ruff check (JSON report)
-        run: uvx ruff@0.17.1 check . --output-format=json --exit-zero > ruff-report.json
-      - name: compare vs frozen budget
+        run: uvx ruff@0.17.6 check . --output-format=json --exit-zero > ruff-report.json
+      - name: compare against the ruff error budget
         run: python .github/scripts/check_ruff_budget.py ruff-report.json .github/ruff-baseline.json
-      - name: assets append-only guard
+      - name: assets only grow guard
         env:
           GUARD_BEFORE: ${{ github.event.before }}
         run: python .github/scripts/check_assets_append_only.py
-      - name: monolith line budget
+      - name: big-file line cap
         run: python .github/scripts/check_monolith_budget.py
       - name: tdqs disclosure elements gate
         run: python .github/scripts/check_tdqs_disclosure.py
@@ -55,6 +56,12 @@ jobs:
         # Hard gate: findings are red. The observation period ended with a
         # clean registry; see check_gate_registry.py for the scope limit.
         run: python .github/scripts/check_gate_registry.py
+      - name: ci-wiring gate
+        # Hard gate: the lint, mypy and pytest jobs must stay in the
+        # workflow, run their tools, and stay in the ci summary. See
+        # check_ci_wiring.py for the scope limit -- deleting the lint job
+        # itself kills this check too, so branch protection covers that.
+        run: python .github/scripts/check_ci_wiring.py
       - name: doc-claims gate
         # Hard gate: the unreleased lane may only claim artifacts that exist.
         # See check_doc_claims.py for the scope limit -- released sections are
@@ -70,6 +77,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
         with:
           enable-cache: true
@@ -77,17 +86,22 @@ jobs:
         with:
           python-version: "3.x"
       - name: install (locked)
-        # D-112: uv sync --frozen installs the committed uv.lock, not a
-        # floating resolution. sync has no --system mode (uv#9399) — the
+        # D-112: uv sync --locked installs the committed uv.lock and fails if
+        # it is stale vs pyproject.toml. sync has no --system mode (uv#9399) — the
         # project env is .venv and commands run via `uv run`. Windows
         # first-check if sync misbehaves: UV_PROJECT_ENVIRONMENT.
-        run: uv sync --frozen
-      - name: mypy | mypy-baseline filter
-        run: |
-          rc=0
-          uv run python -m mypy src/ > mypy-report.txt || rc=$?
-          if [ "$rc" -gt 1 ]; then cat mypy-report.txt; exit "$rc"; fi
-          uv run mypy-baseline filter < mypy-report.txt
+        run: uv sync --locked
+      - name: mypy execution gate
+        # run_mypy_gate.py (issues #226 and #258): fails closed when mypy
+        # crashes, when the report is empty or garbage, when a module drops
+        # out of the checked src/ scope, or when the strict config is
+        # weakened. The baseline was retired in #258, so any type error is a
+        # hard red with no filter in between. The job name stays "mypy
+        # baseline gate" because the recorded branch-protection setting pins
+        # that context (last read 2026-11-14; #256 later got a 403, so the
+        # current value is unverified). Renaming it is a protection change,
+        # not part of #258.
+        run: uv run python .github/scripts/run_mypy_gate.py
 
   test:
     name: pytest (${{ matrix.os }}, ${{ matrix.python-version }})
@@ -96,9 +110,15 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.10", "3.x"]
+        # PR blocking matrix pins the Python versions the project actually
+        # supports (issue #243): the floating "3.x" resolution only runs in
+        # the weekly drift canary below, where its failures do not block
+        # merges.
+        python-version: ["3.10", "3.13"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
         with:
           enable-cache: true
@@ -106,7 +126,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: install (locked)
-        run: uv sync --frozen
+        run: uv sync --locked
       - name: pytest
         run: uv run python -m pytest -q
 
@@ -116,6 +136,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
         with:
           enable-cache: true
@@ -166,6 +188,8 @@ jobs:
       issues: write # job-level escalation only; workflow stays read-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.x"
